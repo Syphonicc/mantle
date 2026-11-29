@@ -1,6 +1,6 @@
 //! mantle: STL -> shell-first hybrid CFD mesh (OpenFOAM polyMesh + SU2). See `--help`.
 use rcore::dexel::Tri;
-use rcore::hexcore::Options;
+use rcore::hexcore::{self, Options};
 use rcore::checks;
 use rcore::pipeline::{self, MeshSpec, Summary};
 use rcore::report;
@@ -23,10 +23,18 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --farfield F         domain side = F * bbox length, cube centred on the body (default 5)
   --level L            octree depth (default: smallest with side/2^L <= h_surf)
   --fillet F           shell fillet radius at concave creases, in units of delta (default 1.0; 0 = plain offset)
-  --feature-angle DEG  wall-node fans only at edges sharper than this (default 25; shallower facet edges are treated as smooth)
-  --edge-nodes on|off  structured fans: wall nodes of columns on sharp convex edges from a 1D discretisation of the edge curve (experimental, default off = cluster feet by proximity)
+  --feature-angle DEG  sharp-edge threshold (default 60): edges turning more get multiple layer directions (fans); smoother facet edges get smoothed
+                       normals. 60 deg keeps the first cell's scaled Jacobian >= cos(30 deg) = 0.87 where an edge is smoothed
+  --relax-first on|off local first-height relaxation (default on): where a layer cell cannot be valid at the requested first height (its base is
+                       warped by more than its height, e.g. at feature corners of thin trailing edges) the first height of those columns is raised
+  --layer-untangle on|off  certified untangling of the layer cells around invalid cells (experimental, default off; fold-free optimiser)
+  --wall-normals phong|nearest  column feet (default phong): smooth crease-split wall normals, the near-wall part of every
+                       column follows the normal of its foot, so feet do not collapse onto facet edges of faceted round walls (leading edges)
+  --edge-nodes on|off  structured fans: wall nodes of columns on sharp convex edges from a 1D discretisation of the edge curve (default on; off = cluster feet by proximity)
   --curvature on|off   curvature-based surface sizing: h = clamp(c R, h_min, h_surf) per triangle (default OFF, experimental: the hex core / pillow needs one uniform shell level, so size transitions on the shell break it, see README of the sizing module); sharp edges (dihedral > 60 deg) are ignored
   --graded-shell on|off graded conforming shell (experimental, default off): shell quads may change size 2:1 (surface T-join + face templates, `surfq`), so curvature sizing can refine leading edges and tips; off = one uniform shell level
+  --pillow-init cp|cone start of the pillow tops (experimental, default cp = closest-point targets): cone = ray targets of a cone field that keeps every fibre inside the cone of its incident core-boundary quad normals (fixes folded pillow hexes at 2:1 steps of the graded core boundary)
+  --untangler local|pillow pillow-layer untangler (experimental, default local = pattern search): pillow = certified fold-free solve on the pillow + one ring of core hexes; falls back to local if its certificate fails
   --grade-z Z --grade-fac F  test hook: triangles with centroid z > Z get the surface size F * h_surf (default F 0.5); use with --graded-shell on
   --curv-c C           cells per radius of curvature, h = C R (default 0.25, ~25 cells per circle)
   --h-min H            smallest surface size (default h_surf / 8; the octree gets at most 3 extra levels)
@@ -59,8 +67,13 @@ struct Cli {
     fillet: f64,
     angle: f64,
     edge_nodes: bool,
+    phong: bool,
+    untangle_layers: bool,
+    relax_first: bool,
     curvature: bool,
     graded: bool,
+    pillow_init: hexcore::PillowInit,
+    untangler: hexcore::Untangler,
     grade_z: Option<f64>,
     grade_fac: f64,
     curv_c: f64,
@@ -74,7 +87,7 @@ struct Cli {
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 25.0, edge_nodes: false, curvature: false, graded: false, grade_z: None, grade_fac: 0.5, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -95,9 +108,14 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--level" => c.level = Some(val("L")?.parse().ok().filter(|l| (1..=16).contains(l)).ok_or("--level: integer 1..16")?),
             "--fillet" => c.fillet = num(val("F")?, a)?,
             "--feature-angle" => c.angle = num(val("DEG")?, a)?,
+            "--relax-first" => c.relax_first = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--relax-first: on|off, got '{o}'")) },
+            "--layer-untangle" => c.untangle_layers = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--layer-untangle: on|off, got '{o}'")) },
+            "--wall-normals" => c.phong = match val("nearest|phong")?.as_str() { "nearest" => false, "phong" => true, o => return Err(format!("--wall-normals: nearest|phong, got '{o}'")) },
             "--edge-nodes" => c.edge_nodes = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--edge-nodes: on|off, got '{o}'")) },
             "--curvature" => c.curvature = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--curvature: on|off, got '{o}'")) },
             "--graded-shell" => c.graded = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--graded-shell: on|off, got '{o}'")) },
+            "--pillow-init" => c.pillow_init = match val("cp|cone")?.as_str() { "cp" => hexcore::PillowInit::ClosestPoint, "cone" => hexcore::PillowInit::Cone, o => return Err(format!("--pillow-init: cp|cone, got '{o}'")) },
+            "--untangler" => c.untangler = match val("local|pillow")?.as_str() { "local" => hexcore::Untangler::Local, "pillow" => hexcore::Untangler::Pillow, o => return Err(format!("--untangler: local|pillow, got '{o}'")) },
             "--grade-z" => c.grade_z = Some(val("Z")?.parse::<f64>().map_err(|e| format!("--grade-z: {e}"))?),
             "--grade-fac" => c.grade_fac = num(val("F")?, a)?,
             "--curv-c" => c.curv_c = num(val("C")?, a)?,
@@ -289,12 +307,15 @@ fn run(c: &Cli) -> Result<(), String> {
         h_surf,
         grade: 0.25,
         delta,
-        opt: Options { fillet: c.fillet, graded_shell: c.graded, ..Options::default() },
+        opt: Options { fillet: c.fillet, graded_shell: c.graded, pillow_init: c.pillow_init, untangler: c.untangler, ..Options::default() },
         nlayers: n,
         dy0: dy0_req.unwrap_or(-1.0),
         growth: c.growth,
         feature_angle: c.angle,
         edge_nodes: c.edge_nodes,
+        phong: c.phong,
+        layer_untangle: c.untangle_layers,
+        relax_first: c.relax_first,
         curvature: c.curvature,
         grade_z: c.grade_z,
         grade_fac: c.grade_fac,

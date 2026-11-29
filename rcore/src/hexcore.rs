@@ -26,6 +26,8 @@
 //!   reused unchanged. `ShellQuads` / `write_shell_quads` export the projected quad surface for the layer step.
 
 use crate::bvh::Bvh;
+use crate::conefield::{self, ConeCfg, ConeInput, ConeStats};
+use crate::foldfree::{self, CellSpec, FoldMesh, Params, Retraction, Solver, VKind};
 use crate::cutmesh::{geom, ring, Cell, CutMesh, Face, Map, FARFIELD, INTERNAL, NONE, ORPHAN, WALL};
 use crate::dexel::Tri;
 use crate::fwn::Fwn;
@@ -125,11 +127,31 @@ pub struct Options {
     /// graded conforming shell (`surfq`): boundary faces with hanging vertices stay in the core; a surface T-join and face templates
     /// give an all-quad shell mesh for the pillow and the layers (default off: such cells are removed, one uniform shell level)
     pub graded_shell: bool,
+    /// start of the pillow tops: closest-point targets (default) or the cone-field ray targets of `conefield` (design FOLDFREE_DESIGN_v1 section 4)
+    pub pillow_init: PillowInit,
+    /// untangler of the pillow layer: the local pattern search `optimise` (default) or the certified `foldfree` solve on pillow hexes + one ring of core hexes
+    pub untangler: Untangler,
+}
+
+/// Start of the pillow tops (`Options::pillow_init`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PillowInit {
+    #[default]
+    ClosestPoint,
+    Cone,
+}
+
+/// Untangler of the pillow layer (`Options::untangler`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Untangler {
+    #[default]
+    Local,
+    Pillow,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { delta: 0.0, gamma: 0.3, theta_max: 60.0, max_proj_h: 2.5, smooth_iters: 5, core_move: 0.0, max_rounds: 5, sj_remove: 0.0, max_removed_frac: 0.03, remove_all_incident: false, opt_sweeps: 30, opt_core: true, opt_ring: false, opt_init: true, opt_cap: 0.5, opt_min_step: 0.02, fillet: 0.0, fillet_k: 8.0, graded_shell: false }
+        Options { delta: 0.0, gamma: 0.3, theta_max: 60.0, max_proj_h: 2.5, smooth_iters: 5, core_move: 0.0, max_rounds: 5, sj_remove: 0.0, max_removed_frac: 0.03, remove_all_incident: false, opt_sweeps: 30, opt_core: true, opt_ring: false, opt_init: true, opt_cap: 0.5, opt_min_step: 0.02, fillet: 0.0, fillet_k: 8.0, graded_shell: false, pillow_init: PillowInit::ClosestPoint, untangler: Untangler::Local }
     }
 }
 
@@ -219,6 +241,31 @@ pub struct HcStats {
     pub shell_levels: usize,
     pub transition_cells: usize,
     pub removed_parity: usize,
+    /// cone mode: boundary vertices whose fallback direction was the cone-projected closest-point direction (`geom_pass`), cone-field statistics,
+    /// pillow min scaled Jacobian of the closest-point start, core-boundary moves accepted / proposed (inflate), pocket quads
+    pub cone_dirs: usize,
+    pub cone: ConeStats,
+    pub cone_ran: bool,
+    pub sj_cp_min: f64,
+    pub cone_moves_accepted: usize,
+    pub pocket_quads: usize,
+    /// foldfree untangler report of the final pass
+    pub ff: FfReport,
+}
+
+/// `foldfree` pillow untangler report.
+#[derive(Clone, Debug, Default)]
+pub struct FfReport {
+    pub ran: bool,
+    /// "B" (admissible start, interior point) or "C+B" (eps-continuation from a tangled start), "targets" if the targets were not valid
+    pub phase: String,
+    pub cells: usize,
+    pub iterations: usize,
+    pub dmin_start: f64,
+    pub dmin_end: f64,
+    pub certificate_pass: bool,
+    pub bad_cells: usize,
+    pub time: f64,
 }
 
 /// Projected shell quads for the layer step (points on the shell, shell normals pointing away from the wall, nearest wall
@@ -304,6 +351,7 @@ struct GeomRes {
     fill: Vec<u32>,
     bad_vertices: usize,
     ray_targets: usize,
+    cone_dirs: usize,
     max_proj_h: f64,
     hmax: Vec<f64>,
     sm: ShellMesh,
@@ -735,14 +783,25 @@ impl Work<'_> {
                 need_ray.push(i);
             }
         }
-        let rays: Vec<Option<Tgt>> = par_map(&need_ray, |&i| {
+        let cone_mode = opt.pillow_init == PillowInit::Cone;
+        let rays: Vec<(Option<Tgt>, bool)> = par_map(&need_ray, |&i| {
             let nl = norm(nrm[i]);
             if nl < 1e-300 {
-                return None;
+                return (None, false);
             }
             let nh = scale(nrm[i], 1.0 / nl);
             let dc = sub(self.cache[&keys[i]].t, pos[i]);
             let ch = scale(dc, 1.0 / norm(dc).max(1e-300));
+            // cone mode: the closest-point direction projected into the cone of the incident quad normals first
+            if cone_mode {
+                if let Some(dp) = conefield::cone_projected(ch, fn_[i].iter().copied(), 0.25) {
+                    if let Some(r) = ray_target(sf, pos[i], dp, opt.max_proj_h * hmax[i]) {
+                        if face_ok(i, sub(r.t, pos[i])) {
+                            return (Some(r), true);
+                        }
+                    }
+                }
+            }
             // directions: vertex normal, then blends with the closest-point direction
             for (a, b) in [(1.0, 0.0), (1.0, 1.0), (2.0, 1.0), (1.0, 2.0)] {
                 let d = add(scale(nh, a), scale(ch, b));
@@ -752,19 +811,20 @@ impl Work<'_> {
                 }
                 if let Some(r) = ray_target(sf, pos[i], scale(d, 1.0 / dl), opt.max_proj_h * hmax[i]) {
                     if face_ok(i, sub(r.t, pos[i])) {
-                        return Some(r);
+                        return (Some(r), false);
                     }
                 }
             }
-            None
+            (None, false)
         });
         let mut bad_leaves: Vec<u32> = Vec::new();
         let mut fill: Vec<u32> = Vec::new();
-        for (&i, r) in need_ray.iter().zip(rays) {
+        for (&i, (r, by_cone)) in need_ray.iter().zip(rays) {
             match r {
                 Some(t) => {
                     g.tg[i] = t;
                     g.ray_targets += 1;
+                    g.cone_dirs += by_cone as usize;
                 }
                 None => {
                     g.bad_vertices += 1;
@@ -917,27 +977,16 @@ struct OptRes {
     core_sj_min: f64,
 }
 
-/// Local optimisation of the pillow layer: Gauss-Seidel sweeps of a derivative-free pattern search per vertex. Shell vertices move
-/// tangentially and are re-projected exactly; core-boundary vertices (and optionally one ring of core-interior vertices) move freely
-/// within `0.5 h` of their lattice position as long as all incident core hexes keep SJ >= 0.5. Vertices of polyhedral (split-face)
-/// core cells, and the hanging nodes on their faces, never move.
-#[allow(clippy::too_many_arguments)]
-fn optimise(w: &Work, bvh: &Bvh, sf: &ShellField, bkeys: &[u64], hexq: &[[u32; 4]], hmax: &[f64], xs: &mut [V3], ps: &mut [V3], opt: &Options) -> OptRes {
-    let (oc, vk, leaves, ml) = (w.oc, w.oc.vertices(), w.oc.leaves(), w.oc.max_level);
-    let nbv = bkeys.len();
-    // octree vertex index of a doubled-lattice key (None for edge midpoints / face centres that are not leaf corners)
+/// Polyhedral core leaves (a face towards a finer neighbour, a hanging / join-edge midpoint on an edge) and the octree vertices that never move:
+/// the corners of such leaves, their hanging nodes and split-face centres.
+fn poly_info(w: &Work) -> (Vec<bool>, Vec<bool>) {
+    let (vk, leaves, ml) = (w.oc.vertices(), w.oc.leaves(), w.oc.max_level);
     let vidx = |k2: u64| -> Option<usize> {
         let c = vertex_coords(k2);
         (c.iter().all(|x| x % 2 == 0)).then(|| vk.binary_search(&vertex_key(c[0] / 2, c[1] / 2, c[2] / 2)).ok()).flatten()
     };
-    let mut bidx = vec![u32::MAX; vk.len()];
-    for (i, &k) in bkeys.iter().enumerate() {
-        if let Some(j) = vidx(k) {
-            bidx[j] = i as u32;
-        }
-    }
-    // vertices of polyhedral core leaves (corners, hanging nodes, split-face centres) are fixed
     let mut fixed = vec![false; vk.len()];
+    let mut poly_leaf = vec![false; leaves.len()];
     for li in 0..leaves.len() {
         if !w.core[li] {
             continue;
@@ -971,6 +1020,7 @@ fn optimise(w: &Work, bvh: &Bvh, sf: &ShellField, bkeys: &[u64], hexq: &[[u32; 4
                 }
             }
         }
+        poly_leaf[li] = poly;
         if poly {
             for n in 0..8 {
                 fixed[w.lv[li][n] as usize] = true;
@@ -987,6 +1037,30 @@ fn optimise(w: &Work, bvh: &Bvh, sf: &ShellField, bkeys: &[u64], hexq: &[[u32; 4
             }
         }
     }
+    (poly_leaf, fixed)
+}
+
+/// Local optimisation of the pillow layer: Gauss-Seidel sweeps of a derivative-free pattern search per vertex. Shell vertices move
+/// tangentially and are re-projected exactly; core-boundary vertices (and optionally one ring of core-interior vertices) move freely
+/// within `0.5 h` of their lattice position as long as all incident core hexes keep SJ >= 0.5. Vertices of polyhedral (split-face)
+/// core cells, and the hanging nodes on their faces, never move.
+#[allow(clippy::too_many_arguments)]
+fn optimise(w: &Work, bvh: &Bvh, sf: &ShellField, bkeys: &[u64], hexq: &[[u32; 4]], hmax: &[f64], xs: &mut [V3], ps: &mut [V3], opt: &Options) -> OptRes {
+    let (oc, vk, leaves) = (w.oc, w.oc.vertices(), w.oc.leaves());
+    let nbv = bkeys.len();
+    // octree vertex index of a doubled-lattice key (None for edge midpoints / face centres that are not leaf corners)
+    let vidx = |k2: u64| -> Option<usize> {
+        let c = vertex_coords(k2);
+        (c.iter().all(|x| x % 2 == 0)).then(|| vk.binary_search(&vertex_key(c[0] / 2, c[1] / 2, c[2] / 2)).ok()).flatten()
+    };
+    let mut bidx = vec![u32::MAX; vk.len()];
+    for (i, &k) in bkeys.iter().enumerate() {
+        if let Some(j) = vidx(k) {
+            bidx[j] = i as u32;
+        }
+    }
+    // vertices of polyhedral core leaves (corners, hanging nodes, split-face centres) are fixed
+    let (_, fixed) = poly_info(w);
     // ring-1 core-interior vertices
     let mut ring_of: Map<u32, u32> = Map::default();
     let mut ring_v: Vec<u32> = Vec::new();
@@ -1179,6 +1253,173 @@ fn optimise(w: &Work, bvh: &Bvh, sf: &ShellField, bkeys: &[u64], hexq: &[[u32; 4
     res
 }
 
+/// soft margin of the cone field in cone mode (certified margin stays the `ConeCfg` default 0.25; see `ConeCfg::c_field`)
+const CONE_C_FIELD: f64 = 0.4;
+
+/// `conefield::Shell` over the shell field.
+struct ShellAdapter<'a, 'b>(&'a ShellField<'b>);
+impl conefield::Shell for ShellAdapter<'_, '_> {
+    fn ray(&self, v: V3, dir: V3, smax: f64) -> Option<V3> {
+        self.0.ray(v, dir, smax).map(|r| r.0)
+    }
+    fn project(&self, x: V3) -> Option<V3> {
+        self.0.project(x).map(|r| r.0)
+    }
+}
+
+/// `foldfree` retraction of the pillow tops: `ShellField::project`, normal = normalised `p - foot`.
+struct ShellRetraction<'a, 'b>(&'a ShellField<'b>);
+impl Retraction for ShellRetraction<'_, '_> {
+    fn retract(&self, _kind: VKind, x: V3) -> (V3, V3) {
+        match self.0.project(x) {
+            Some((t, w, _)) => {
+                let d = sub(t, w);
+                let l = norm(d);
+                (t, if l > 1e-300 { scale(d, 1.0 / l) } else { [0.0, 0.0, 1.0] })
+            }
+            None => (x, [0.0; 3]),
+        }
+    }
+}
+
+/// Pillow hexes + one ring of (non-polyhedral) core hexes touching a core-boundary vertex, in `foldfree` numbering: `[0, nbv)` core-boundary
+/// vertices, `[nbv, 2 nbv)` pillow tops, then the other vertices of the ring cells. Polyhedral core cells (split faces, hanging / join-edge
+/// midpoints) are left out of the system and all their vertices are `Fixed` (as in `optimise`).
+struct RingSys {
+    nbv: usize,
+    pos: Vec<V3>,
+    cells: Vec<[u32; 8]>,
+    npil: usize,
+    kinds: Vec<VKind>,
+    /// lattice geometry (target) of every core cell (cells `npil..`)
+    core_tgt: Vec<[V3; 8]>,
+    /// per core-boundary vertex: indices into `cells` of the incident core cells
+    inc_core: Vec<Vec<u32>>,
+}
+
+fn ring_system(w: &Work, bkeys: &[u64], hexq: &[[u32; 4]], xs: &[V3]) -> RingSys {
+    let (oc, vk, leaves) = (w.oc, w.oc.vertices(), w.oc.leaves());
+    let nbv = bkeys.len();
+    let (poly_leaf, fixed) = poly_info(w);
+    let vidx = |k2: u64| -> Option<usize> {
+        let c = vertex_coords(k2);
+        (c.iter().all(|x| x % 2 == 0)).then(|| vk.binary_search(&vertex_key(c[0] / 2, c[1] / 2, c[2] / 2)).ok()).flatten()
+    };
+    let mut bidx = vec![u32::MAX; vk.len()];
+    for (i, &k) in bkeys.iter().enumerate() {
+        if let Some(j) = vidx(k) {
+            bidx[j] = i as u32;
+        }
+    }
+    let mut pos: Vec<V3> = xs.to_vec();
+    pos.extend(std::iter::repeat_n([0.0; 3], nbv));
+    let mut cells: Vec<[u32; 8]> = hexq.iter().map(|h| [h[0], h[1], h[2], h[3], nbv as u32 + h[0], nbv as u32 + h[1], nbv as u32 + h[2], nbv as u32 + h[3]]).collect();
+    let npil = cells.len();
+    let mut kinds: Vec<VKind> = (0..nbv).map(|i| if vidx(bkeys[i]).is_some_and(|j| !fixed[j]) { VKind::Free } else { VKind::Fixed }).collect();
+    kinds.extend(std::iter::repeat_n(VKind::OnSurface(0), nbv));
+    let mut fidx: Map<u32, u32> = Map::default();
+    let mut core_tgt: Vec<[V3; 8]> = Vec::new();
+    for li in 0..leaves.len() {
+        if !w.core[li] || poly_leaf[li] || !w.lv[li].iter().any(|&v| bidx[v as usize] != u32::MAX) {
+            continue;
+        }
+        let mut c = [0u32; 8];
+        let mut t = [[0.0; 3]; 8];
+        for n in 0..8 {
+            let v = w.lv[li][n];
+            t[n] = oc.vertex_pos(vk[v as usize]);
+            c[n] = if bidx[v as usize] != u32::MAX {
+                bidx[v as usize]
+            } else {
+                *fidx.entry(v).or_insert_with(|| {
+                    pos.push(t[n]);
+                    kinds.push(VKind::Fixed);
+                    pos.len() as u32 - 1
+                })
+            };
+        }
+        cells.push([c[0], c[1], c[3], c[2], c[4], c[5], c[7], c[6]]);
+        core_tgt.push([t[0], t[1], t[3], t[2], t[4], t[5], t[7], t[6]]);
+    }
+    let mut inc_core: Vec<Vec<u32>> = vec![Vec::new(); nbv];
+    for (ci, c) in cells.iter().enumerate().skip(npil) {
+        for &v in c {
+            if (v as usize) < nbv {
+                inc_core[v as usize].push(ci as u32);
+            }
+        }
+    }
+    RingSys { nbv, pos, cells, npil, kinds, core_tgt, inc_core }
+}
+
+/// Accepts the proposed core-boundary moves (inflate) one by one while all incident core hexes keep a scaled Jacobian >= `CORE_FLOOR`;
+/// only moves of `Free` vertices are considered. Returns the number accepted.
+fn accept_moves(r: &RingSys, moves: &[(u32, V3)], xs: &mut [V3]) -> usize {
+    let mut pos = r.pos.clone();
+    pos[..r.nbv].copy_from_slice(xs);
+    let mut n = 0;
+    for &(v, p) in moves {
+        let v = v as usize;
+        if r.kinds[v] != VKind::Free {
+            continue;
+        }
+        let old = pos[v];
+        pos[v] = p;
+        if r.inc_core[v].iter().all(|&c| hex_sj_min(&gather(&pos, &r.cells[c as usize])) >= CORE_FLOOR) {
+            xs[v] = p;
+            n += 1;
+        } else {
+            pos[v] = old;
+        }
+    }
+    n
+}
+
+/// Certified untangling of the pillow layer: `foldfree` solve (tops `OnSurface`, core-boundary vertices `Free`, rest `Fixed`; targets: right column
+/// of the mean fibre length over the bottom quad for pillow hexes, lattice cubes for core hexes). On a passing certificate (all tets of
+/// all system cells admissible, no bad face pyramid) `xs` / `ps` are replaced by the result.
+fn ff_untangle(r: &RingSys, sf: &ShellField, xs: &mut [V3], ps: &mut [V3]) -> FfReport {
+    let t0 = Instant::now();
+    let nbv = r.nbv;
+    let mut rep = FfReport { ran: true, cells: r.cells.len(), ..Default::default() };
+    let mut x = r.pos.clone();
+    x[..nbv].copy_from_slice(xs);
+    x[nbv..2 * nbv].copy_from_slice(ps);
+    let specs: Vec<CellSpec> = r.cells.iter().map(|c| CellSpec::Hex(*c)).collect();
+    let mut m = FoldMesh::new(x.len(), &specs);
+    let mut tg: Vec<V3> = Vec::with_capacity(8 * r.cells.len());
+    for (ci, c) in r.cells.iter().enumerate() {
+        if ci < r.npil {
+            let h = (0..4).map(|k| norm(sub(x[c[4 + k] as usize], x[c[k] as usize]))).sum::<f64>() / 4.0;
+            tg.extend_from_slice(&foldfree::right_column_hex(std::array::from_fn(|k| x[c[k] as usize]), h));
+        } else {
+            tg.extend_from_slice(&r.core_tgt[ci - r.npil]);
+        }
+    }
+    if m.set_targets(tg).is_err() {
+        rep.phase = "targets".into();
+        rep.time = t0.elapsed().as_secs_f64();
+        return rep;
+    }
+    let p = Params::default();
+    let ret = ShellRetraction(sf);
+    let solver = Solver::new(&m, r.kinds.clone(), &ret, p.clone());
+    let sr = solver.solve(&mut x);
+    let cert = m.certificate(&x, p.tau_adm, p.pyr_min, p.threads);
+    rep.phase = if sr.start_admissible { "B" } else { "C+B" }.into();
+    rep.iterations = sr.c_iters + sr.b_iters;
+    rep.dmin_start = sr.dmin_start;
+    rep.dmin_end = sr.dmin_end;
+    rep.certificate_pass = cert.admissible;
+    rep.bad_cells = cert.bad_cells.len();
+    if cert.admissible {
+        xs.copy_from_slice(&x[..nbv]);
+        ps.copy_from_slice(&x[nbv..2 * nbv]);
+    }
+    rep.time = t0.elapsed().as_secs_f64();
+    rep
+}
+
 /// Build the hex-core + pillow mesh from a shell-clipped, buffered octree (`Octree::build_clipped` with `Clip::Shell`).
 pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
     let delta = oc.clip.delta().expect("hexcore needs an octree built with Clip::Shell");
@@ -1295,6 +1536,7 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
         st.max_proj_dist_over_h = g.max_proj_h;
         st.normal_violations_final = g.bad_vertices;
         st.ray_targets = g.ray_targets;
+        st.cone_dirs = g.cone_dirs;
         let m = w.manifold_scan(&bq);
         (st.open_edges, st.nonmanifold_edges_final, st.nonmanifold_verts_final) = (m.open_edges, m.nm_edges, m.nm_verts);
         st.core_boundary_quads = bq.len();
@@ -1336,9 +1578,46 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
         st.stage_initial = sj_stage(&hexq, &xs, &ps);
         st.sj_hist_before = b_hist;
         t_pil += t.elapsed().as_secs_f64();
+        // cone-field start (pillow_init = cone) and system of pillow + core-ring hexes (cone moves, certified untangler)
+        let cone_on = opt.pillow_init == PillowInit::Cone;
+        let ff_on = opt.untangler == Untangler::Pillow;
+        let ring_sys: Option<RingSys> = (cone_on || ff_on).then(|| {
+            w.jset = g.sm.jpairs.iter().map(|&p| (p, ())).collect();
+            w.refresh_qv();
+            ring_system(&w, &bkeys, &hexq, &xs)
+        });
+        if cone_on {
+            let t = Instant::now();
+            st.sj_cp_min = b_min;
+            let ccfg = ConeCfg { max_proj_h: opt.max_proj_h, c_field: CONE_C_FIELD, extra_jacobi: 200, ..ConeCfg::default() };
+            let res = conefield::build(&ConeInput { xs: &xs, quads: &hexq, cp: &ps, h: &g.hmax }, &ShellAdapter(&sf), &ccfg);
+            ps.copy_from_slice(&res.targets);
+            st.cone_moves_accepted = accept_moves(ring_sys.as_ref().unwrap(), &res.moves, &mut xs);
+            st.pocket_quads = res.pockets.iter().map(|p| p.len()).sum();
+            st.cone = res.stats;
+            st.cone_ran = true;
+            let (mn, hi, _) = hist(&xs, &ps);
+            st.sj_min_before = mn;
+            st.sj_hist_before = hi;
+            st.stage_initial = sj_stage(&hexq, &xs, &ps);
+            t_pil += t.elapsed().as_secs_f64();
+        }
 
         // quality improvement
         let t = Instant::now();
+        let mut ff_pass = false;
+        if ff_on {
+            let rep = ff_untangle(ring_sys.as_ref().unwrap(), &sf, &mut xs, &mut ps);
+            ff_pass = rep.certificate_pass;
+            st.ff = rep;
+        }
+        if ff_pass {
+            st.stage_smooth = sj_stage(&hexq, &xs, &ps);
+            st.stage_opt = st.stage_smooth;
+            st.core_sj_min = 1.0;
+        }
+        let mut unproj = vec![false; nbv];
+        if !ff_pass {
         if opt.core_move > 0.0 {
             for i in 0..nbv {
                 let (old, xo) = (local(i, &xs, &ps), xs[i]);
@@ -1403,7 +1682,6 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
         st.stage_opt = sj_stage(&hexq, &xs, &ps);
         // last resort: vertices of hexes with min corner scaled Jacobian <= sj_remove move along the vertex normal towards the core
         // (off the shell) to the best local Jacobian
-        let mut unproj = vec![false; nbv];
         for _ in 0..10 {
             let mut vs: Vec<usize> = hexq.iter().filter(|h| hex_min(h, &xs, &ps) <= opt.sj_remove).flat_map(|h| h.iter().map(|&v| v as usize)).collect();
             if vs.is_empty() {
@@ -1429,6 +1707,7 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
                 }
                 ps[i] = best.1;
             }
+        }
         }
         st.unprojected = unproj.iter().filter(|&&u| u).count();
         let (a_min, a_hist, a_mean) = hist(&xs, &ps);

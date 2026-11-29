@@ -436,7 +436,9 @@ pub struct Full<'a> {
 pub fn verdict(f: &Full) -> Verdict {
     let m = &f.mesh.metrics;
     let p = f.params;
-    if m.failed_checks > 0 || p.orphan_faces > 0 || p.layer_nonpositive > 0 || p.su2_nonpositive > 0 || f.geom.findings.iter().any(|x| x.severity == Severity::Error) {
+    // the aspect-ratio check alone does not make a layered mesh bad (see `quality::info_only`); hex corner Jacobians from the final geometry
+    let failed = m.failed_checks - (m.n_aspect_gt1000 > 0) as usize;
+    if failed > 0 || p.orphan_faces > 0 || m.n_jacobian > 0 || p.su2_nonpositive > 0 || f.geom.findings.iter().any(|x| x.severity == Severity::Error) {
         return Verdict::Problems;
     }
     if f.mesh.clusters.iter().any(|c| c.severity == Severity::Error) {
@@ -511,6 +513,9 @@ pub fn markdown(f: &Full) -> String {
         "- mesh: {} cells ({} hex, {} polyhedra), {} points; core {} + pillow {} + layers {}\n- checkMesh-equivalent checks failed: {} (non-orthogonality, skewness, face pyramids, volumes, aspect ratio, closed cells)\n- bad cells: {} ({} core, {} pillow, {} layer) in {} issue clusters\n",
         p.cells, p.hex, p.poly, p.points, p.core, p.pillow, p.layer_cells, m.failed_checks, m.n_bad_cells, mr.bad_stage[0], mr.bad_stage[1], mr.bad_stage[2], mr.clusters.len()
     );
+    if m.n_aspect_gt1000 > 0 {
+        s += &format!("- note: {} cells have aspect ratio > 1000 (max {:.0}); `checkMesh` reports this as a failed check, but it is expected for wall-resolved boundary layers (first cell much thinner than the surface cells) and not counted as a problem here\n", m.n_aspect_gt1000, m.aspect_max);
+    }
     if p.orphan_faces > 0 {
         s += &format!("- ERROR: {} orphan boundary faces (holes in the mesh; SU2 will reject it)\n", p.orphan_faces);
     }

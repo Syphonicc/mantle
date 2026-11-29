@@ -12,7 +12,7 @@
 [![Status](https://img.shields.io/badge/status-research%20prototype-orange.svg)](#limitations)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Results](#measured-results-2d-prototype) · [3D status](#3d-status-rust-core-rcore) · [Roadmap](#roadmap) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [3D results](#3d-head-to-head-onera-m6-and-a-second-wing) · [2D results](#measured-results-2d-prototype) · [3D status](#3d-status-rust-core-rcore) · [Roadmap](#roadmap) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -24,10 +24,12 @@ mantle is an open-source mesh generator for viscous CFD. It reads an STL and wri
 - layers that survive sharp edges, narrow gaps and dirty geometry;
 - one mesh that runs in both OpenFOAM and SU2.
 
-> **Status: research prototype.** The 2D method is validated against snappyHexMesh, Gmsh and NASA reference data. The 3D core builds valid wall-resolved meshes on smooth and sharp-edged bodies; sharp concave junctions are still being worked on (see [Limitations](#limitations)). Not production-ready yet: bug reports and test geometries are very welcome.
+> **Status: research prototype.** The 2D method is validated against snappyHexMesh, Gmsh and NASA reference data. In 3D, mantle is benchmarked head to head against snappyHexMesh and cfMesh on the ONERA M6 wing and a second, untuned wing ([full benchmark](docs/BENCHMARK_3D_v1.md)). Open items: about ten invalid cells at wing-tip trailing-edge corners at y+ ≈ 1, and sharp concave junctions (see [Limitations](#limitations)). Not production-ready yet: bug reports and test geometries are very welcome.
 
 ## Highlights
 
+- **3D, ONERA M6 at y+ ≈ 1: 99.998 % of the wall gets the requested first cell**, against 0 % for snappyHexMesh (best of 6 tuned configurations: layers collapse) and 13 % for cfMesh ([details](#3d-head-to-head-onera-m6-and-a-second-wing)).
+- **3D, untuned second wing at default sizing: 99.7 % of the wall on target and `checkMesh` "Mesh OK"**, against 65 % for the best snappyHexMesh configuration.
 - **100 % of first cells on spec at y+ ≈ 1** in 2D, where snappyHexMesh with default settings collapses every layer ([details](#y-1-against-snappyhexmesh)).
 - **Closer to NASA reference data than Gmsh** at equal refinement on the NACA 0012 (Cl/Cd, [details](#against-gmsh)).
 - **Dirty STL in**: inside/outside from fast winding numbers; holes, folds and overlapping parts are handled or reported, never silently meshed through.
@@ -110,6 +112,29 @@ layers = columns from the shell down to the wall
 OpenFOAM polyMesh  +  SU2 native mesh
 ```
 
+## 3D head-to-head: ONERA M6 and a second wing
+
+Same STL and the same target sizing (surface cell size, layer count, first height, growth) for every mesher; every mesh is measured by the
+same mesher-independent script. snappyHexMesh was tuned over 6 configurations (relative/absolute sizes, feature angles, relaxed iterations,
+both mesh shrinkers) and its best result is shown. Full tables, settings and commands: [docs/BENCHMARK_3D_v1.md](docs/BENCHMARK_3D_v1.md).
+
+![ONERA M6 at y+ = 1: mantle keeps all 29 layers around the leading and trailing edge, snappyHexMesh collapses them](docs/figures/h2h_m6_yplus1.png)
+
+"On target" = share of the wall whose first cell is within 0.5-2x the requested height (what a y+ target asks for).
+
+| Case | mantle | snappyHexMesh (best of 6) | cfMesh |
+|---|---|---|---|
+| ONERA M6, 12 layers | **100 %** on target, 12/12 layers | 31 % (40 % of the wall without layers), 5.3/12 layers | 0 % (first cell 0.3x), 2012 skewed faces |
+| ONERA M6, y+ = 1, 29 layers | **99.998 %**, 29/29 layers, 11 invalid cells | 0 % (layers collapse), best 3.5/29 layers | 13 %, 31,350 negative cells |
+| Second wing (NACA 4412, untuned), 12 layers | **99.7 %**, `checkMesh` "Mesh OK" | 65 %, 8.6/12 layers | 0 % (first cell 0.3x) |
+| Second wing, y+ = 1, 27 layers | **99.9 %**, 10 invalid cells | 0 %, 2.6/27 layers | 77 %, 6,927 negative cells |
+
+Being fair about it: snappyHexMesh always produced a valid mesh, because it removes layers wherever they would break its quality rules.
+mantle keeps the layers, and at y+ = 1 still leaves about ten invalid cells (0.002 % of cells) at the wing-tip trailing-edge corners, where
+the wing is thinner than a quarter of the layer stack; `mantle_report.md` points to them. Gmsh is not in the 3D table: its STL
+boundary-layer route did not produce a volume mesh here without expert tuning. In SU2 (Euler, official M6 settings) mantle's default M6
+mesh gives CL = 0.2907 against 0.2808 on SU2's own test mesh.
+
 ## Measured results (2D prototype)
 
 All numbers were measured in this repo with identical specs for every mesher; the scripts are listed further down.
@@ -176,15 +201,16 @@ Test bodies: sphere, sphere ∪ torus (intersecting, i.e. a dirty soup), and a s
 | Inside/outside of 16.8M grid nodes on a 21k-triangle dirty soup | 0.26 s CPU (tri-dexel + fast winding fallback); 0.125 s GPU; 100 % agreement with exact winding numbers |
 | Octree, 14.4M leaves, strict 2:1 balance | 24 s; 0 balance violations; exact surface crossings to 1e-16 |
 | Hex core + pillow layer on the shell | Min scaled Jacobian 0.50 / 0.37 / 0.50; 0 cells below 0.2; default `checkMesh` reports "Mesh OK"; SU2 loads clean |
+| Boundary layers on wings (smoothed wall normals, multi-direction fans at sharp edges, local first-height relaxation) | ONERA M6 and a NACA 4412 wing: first cell on target over 99.7-100 % of the wall at 12 layers and over 99.9 % at y+ ≈ 1 (27-29 layers); 0 invalid cells at default sizing |
 | Boundary layers (12 layers, harmonic streamline columns, filleted shell) | Sphere and cube: 0 inverted cells, first cell on spec, prism/pyramid fans at the cube edges, "Mesh OK" in 2–4 s. Sphere ∪ torus and two intersecting boxes: 0 inverted cells, but a few flagged faces at the junction (see Limitations). SA RANS smoke test in SU2 converges 1e-5 → 1e-8 in 300 iterations |
 | `mantle` command line | STL (ASCII or binary) in → OpenFOAM case + SU2 mesh + JSON summary out, with automatic sizing and first cell from target y+ |
 
 ### Limitations
 
 - **Sharp concave junctions are not fully solved.** Where convex edges meet a concave crease (e.g. two intersecting boxes) or two bodies intersect (sphere ∪ torus), the layer mesh has 0 inverted cells but OpenFOAM's default `checkMesh` still flags a handful of wrongly oriented / skew faces, and the wall surface is visibly rough along the junction. This is the main open problem; real geometry (wing roots, fillets) depends on it.
-- **Thin sharp trailing edges at fine sizing.** On the ONERA M6 wing the default sizing gives a valid mesh (0 inverted cells; checkMesh flags a few dozen skewed faces at the trailing edge, and `mantle_report.md` points them out), but finer surface sizing currently produces inverted cells at the trailing edge. Leading edges whose radius is smaller than the surface cell size are under-resolved, because the hex core needs one uniform cell size along the shell (transition templates are on the roadmap).
+- **Wing-tip trailing-edge corners at y+ ≈ 1.** Where a sharp trailing edge meets the tip and the wing is thinner than a quarter of the layer stack, about ten layer cells stay invalid at y+ ≈ 1 (ONERA M6: 11 of 614k; second wing: 10 of 491k). At default sizing both wings have 0 invalid cells. The fix is a layer thickness that follows the local body thickness (planned). Graded shells for curvature-refined leading edges are experimental (`--graded-shell on --pillow-init cone`).
 - **2D speed and angles:** the 2D prototype is pure Python, and its minimum angles in the SU2 export are worse than Gmsh's.
-- **Not yet benchmarked in 3D:** no 3D benchmark against Gmsh, snappyHexMesh or cfMesh yet, and no 3D force validation.
+- **3D benchmark scope:** two wings so far (ONERA M6, NACA 4412); no Gmsh comparison in 3D; force validation only for SU2 Euler on M6 (CL within 3.5 % of the SU2 test mesh, residual stalls at 1e-6); no RANS validation yet.
 - **Strict checks flag a known artefact:** OpenFOAM's optional `-allGeometry` check flags 2:1 octree transition cells as "concave". This is a round-off effect on exactly coplanar faces, and snappyHexMesh meshes show the same flag.
 
 ## Roadmap
@@ -196,7 +222,9 @@ Test bodies: sphere, sphere ∪ torus (intersecting, i.e. a dirty soup), and a s
 - [x] Mesh health report: input checks, checkMesh-equivalent metrics, localised issues with suggestions
 - [ ] Sharp concave junctions and thin trailing edges: front-collision handling (T-Rex-style transition cells)
 - [ ] Octree transition templates on the shell, so curvature-based sizing can refine leading edges and tips
-- [ ] 3D validation at y+ ≈ 1: sphere drag, wing–body junction, against snappyHexMesh, cfMesh and Gmsh
+- [x] 3D head-to-head at y+ ≈ 1 against snappyHexMesh (tuned) and cfMesh on two wings ([benchmark](docs/BENCHMARK_3D_v1.md))
+- [ ] Local layer thickness from body thickness (wing-tip trailing-edge corners at y+ ≈ 1)
+- [ ] RANS validation (M6, then NASA CRM), wing–body junction, Gmsh in 3D
 - [ ] Python bindings (PyO3) and `pip install`
 - [ ] Conforming 2:1 templates (all-hex core), parallel optimiser, GPU geometry stage
 - [ ] ML sizing: predict δ(x), first-cell height and layer count from geometry plus Re/Ma ([spec](docs/ML_SIZING_SPEC_v1.md))

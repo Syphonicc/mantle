@@ -35,6 +35,12 @@ pub struct MeshSpec {
     pub feature_angle: f64,
     /// see `LayerOptions::edge_nodes`
     pub edge_nodes: bool,
+    /// see `LayerOptions::phong`
+    pub phong: bool,
+    /// certified untangling of the layer cells around invalid cells (`layerfix`)
+    pub layer_untangle: bool,
+    /// local first-height relaxation at columns whose cells cannot be valid at the requested first height (`layerfix::relax_first_height`)
+    pub relax_first: bool,
     /// smoothing sweeps; negative = default (25 harmonic, 0 nearest)
     pub smooth: i64,
     pub write_foam: bool,
@@ -52,7 +58,7 @@ pub struct MeshSpec {
 
 impl Default for MeshSpec {
     fn default() -> Self {
-        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5 }
+        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5 }
     }
 }
 
@@ -162,8 +168,27 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         if dy0 <= 0.0 {
             dy0 = layers::fit_dy0(delta, nlayers, growth);
         }
-        layers::build(&hc, tris, &LayerOptions { features: spec.features, cont: spec.cont, cont_rings: spec.cont_rings, zip: spec.zip, n: nlayers, dy0, growth, snap: spec.snap, repair_sj: spec.repair_sj, columns, hg_k: spec.hg_k, feature_angle: spec.feature_angle, edge_nodes: spec.edge_nodes, smooth_sweeps: if spec.smooth >= 0 { spec.smooth as usize } else if columns == Columns::Harmonic { 25 } else { 0 } })
+        layers::build(&hc, tris, &LayerOptions { features: spec.features, cont: spec.cont, cont_rings: spec.cont_rings, zip: spec.zip, n: nlayers, dy0, growth, snap: spec.snap, repair_sj: spec.repair_sj, columns, hg_k: spec.hg_k, feature_angle: spec.feature_angle, edge_nodes: spec.edge_nodes, phong: spec.phong, smooth_sweeps: if spec.smooth >= 0 { spec.smooth as usize } else if columns == Columns::Harmonic { 25 } else { 0 } })
     });
+    let mut lm = lm;
+    let fix = match lm.as_mut() {
+        Some(l) if spec.layer_untangle => {
+            let bvh = crate::bvh::Bvh::new(tris);
+            let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 25.0 };
+            let wn = crate::wallnormal::WallNormals::new(tris, ang);
+            Some(crate::layerfix::untangle(&hc, l, &bvh, &wn, 2, 200_000))
+        }
+        _ => None,
+    };
+    let relax = match lm.as_mut() {
+        Some(l) if spec.relax_first => Some(crate::layerfix::relax_first_height(&hc, l, 3.0, 1000.0, 8)),
+        _ => None,
+    };
+    // last: cells still invalid are merged with a neighbour (local layer termination); changes cell ids
+    let merged = match lm.as_mut() {
+        Some(l) if spec.relax_first => Some(crate::layerfix::merge_invalid_layer_cells(l, 6, 4)),
+        _ => None,
+    };
     let t_layers = t.elapsed().as_secs_f64();
     let (m, s) = (lm.as_ref().map_or(&hc.mesh, |l| &l.mesh), &hc.stats);
 
@@ -204,10 +229,36 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     let pj: Vec<String> = patches.iter().map(|(n, c)| format!("\"{n}\": {c}")).collect();
     let stg = |x: &hexcore::SjStage| format!("{{\"min\": {:e}, \"mean\": {:.6}, \"n_lt_0p1\": {}, \"n_lt_0p2\": {}, \"n_lt_0p3\": {}}}", x.min, x.mean, x.n_lt_0p1, x.n_lt_0p2, x.n_lt_0p3);
     let lj = lm.as_ref().map_or(String::new(), |l| format!(", \"layers\": {}, \"t_layers_total\": {:.3}", l.stats.json(), t_layers));
+    let lj = match &relax {
+        Some(r) => format!("{lj}, \"relax_first\": {}", r.json()),
+        None => lj,
+    };
+    let lj = match &merged {
+        Some(r) => format!("{lj}, \"layer_merge\": {}", r.json()),
+        None => lj,
+    };
+    let lj = match &fix {
+        Some(f) => format!("{lj}, \"layer_untangle\": {}", f.json()),
+        None => lj,
+    };
     let ext = format!(
         ", \"sj_min_initial\": {:e}, \"sj_min_after_smooth\": {:e}, \"sj_min_after_opt\": {:e}, \"n_sj_below_0p1\": {}, \"n_sj_below_0p3\": {}, \"opt_sweeps\": {}, \"moved_core_vertices\": {}, \"core_sj_min\": {:e}, \"t_opt\": {:.3}, \"fillet\": {}, \"ridge_nodes\": {}, \"grid_nodes\": {}, \"t_shell\": {:.3}, \"stage_initial\": {}, \"stage_smooth\": {}, \"stage_opt\": {}, \"graded_shell\": {}, \"odd_faces\": {}, \"tjoin_edges\": {}, \"tjoin_max_path\": {}, \"tpl_count\": [{}, {}, {}, {}], \"shell_faces\": {}, \"shell_levels\": {}, \"transition_cells\": {}, \"removed_parity\": {}",
         s.stage_initial.min, s.stage_smooth.min, s.stage_opt.min, s.n_sj_below_0p1, s.n_sj_below_0p3, s.opt_sweeps, s.moved_core_vertices, s.core_sj_min, s.t_opt, opt.fillet, s.ridge_nodes, s.grid_nodes, s.t_shell, stg(&s.stage_initial), stg(&s.stage_smooth), stg(&s.stage_opt), opt.graded_shell, s.odd_faces, s.tjoin_edges, s.tjoin_max_path, s.tpl_count[0], s.tpl_count[1], s.tpl_count[2], s.tpl_count[3], s.shell_faces, s.shell_levels, s.transition_cells, s.removed_parity
     ) + &lj;
+    // S4 / S5 members, only when a non-default pillow option is on (default summaries stay byte-identical)
+    let ext = if opt.pillow_init != hexcore::PillowInit::ClosestPoint || opt.untangler != hexcore::Untangler::Local {
+        let c = &s.cone;
+        let f = &s.ff;
+        ext + &format!(
+            ", \"pillow_init\": \"{}\", \"untangler\": \"{}\", \"sj_cp_min\": {:e}, \"cone_dirs\": {}, \"cone_moves_accepted\": {}, \"pocket_quads\": {}, \"cone\": {{\"ran\": {}, \"n_violators\": {}, \"n_active\": {}, \"iters\": {}, \"n_projected\": {}, \"n_lemma_h\": {}, \"n_no_cone\": {}, \"n_ray_miss\": {}, \"e2_fail\": {}, \"e3_fail\": {}, \"e4_fail\": {}, \"e5_fail\": {}, \"cert_fail\": {}, \"fail_initial\": {}, \"fail_final\": {}, \"inflated\": {}, \"pockets\": {}, \"sigma\": {:e}, \"sigma_fan\": {:e}, \"refined\": {}}}, \"foldfree\": {{\"ran\": {}, \"phase\": \"{}\", \"cells\": {}, \"iterations\": {}, \"dmin_start\": {:e}, \"dmin_end\": {:e}, \"certificate_pass\": {}, \"bad_cells\": {}, \"time\": {:.3}}}",
+            if opt.pillow_init == hexcore::PillowInit::Cone { "cone" } else { "cp" },
+            if opt.untangler == hexcore::Untangler::Pillow { "pillow" } else { "local" },
+            s.sj_cp_min, s.cone_dirs, s.cone_moves_accepted, s.pocket_quads, s.cone_ran, c.n_violators, c.n_active, c.iters, c.n_projected, c.n_lemma_h, c.n_no_cone, c.n_ray_miss, c.e2_fail, c.e3_fail, c.e4_fail, c.e5_fail, c.cert_fail, c.fail_initial, c.fail_final, c.inflated, c.pockets, c.sigma, c.sigma_fan, c.refined,
+            f.ran, f.phase, f.cells, f.iterations, f.dmin_start, f.dmin_end, f.certificate_pass, f.bad_cells, f.time
+        )
+    } else {
+        ext
+    };
     let h = |a: &[usize; 5]| format!("[{}, {}, {}, {}, {}]", a[0], a[1], a[2], a[3], a[4]);
     let json = format!(
         "{{\"leaves\": {}, \"balance_violations\": {}, \"delta\": {}, \"gamma\": {}, \"theta_max\": {}, \"core_initial\": {}, \"core_cells\": {}, \"removed_margin\": {}, \"removed_nonfluid\": {}, \"removed_nonmanifold\": {}, \"removed_hanging\": {}, \"removed_split\": {}, \"removed_normal\": {}, \"added_fill\": {}, \"removed_jacobian\": {}, \"rounds\": {}, \"post_rounds\": {}, \"budget_hit\": {}, \"unprojected\": {}, \"ray_targets\": {}, \"smooth_ray_moves\": {}, \"manifold_iters\": {}, \"core_boundary_quads\": {}, \"core_boundary_verts\": {}, \"open_edges\": {}, \"nonmanifold_edges_final\": {}, \"nonmanifold_verts_final\": {}, \"normal_violations_final\": {}, \"jacobian_violations_final\": {}, \"pillow_hexes\": {}, \"core_hex\": {}, \"core_poly\": {}, \"core_split_faces\": {}, \"sj_min_before\": {:e}, \"sj_min_after\": {:e}, \"sj_mean\": {:.6}, \"n_sj_below_0p2\": {}, \"n_sj_below_0\": {}, \"sj_hist_before\": {}, \"sj_hist_after\": {}, \"max_proj_dist_over_h\": {:.4}, \"smooth_accepted\": {}, \"smooth_rejected\": {}, \"core_move_rejected\": {}, \"cells\": {}, \"hex_cells\": {}, \"poly_cells\": {}, \"orphan_faces\": {}, \"nonmanifold_faces\": {}, \"nonpositive_cells\": {}, \"min_vol_ratio\": {:e}, \"volume\": {:.15e}, \"n_points\": {}, \"n_faces\": {}, \"n_internal_faces\": {}, \"patches\": {{{}}}, \"su2\": {{\"tet\": {}, \"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"points\": {}, \"shell_elems\": {}, \"farfield_elems\": {}, \"hex_decomposed\": {}, \"quads_split\": {}, \"nonpositive\": {}}}, \"t_octree\": {:.3}, \"t_hexcore\": {:.3}, \"t_core\": {:.3}, \"t_manifold\": {:.3}, \"t_normal\": {:.3}, \"t_pillow\": {:.3}, \"t_smooth\": {:.3}, \"t_assemble\": {:.3}, \"t_foam\": {:.3}, \"t_su2\": {:.3}, \"t_total\": {:.3}{}}}",
@@ -227,7 +278,8 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         n_prism: s2.n_prism,
         n_pyramid: s2.n_pyramid,
         n_points: m.points.len(),
-        nonpositive_cells: m.stats.n_nonpositive_cells,
+        // from the final geometry (layer post-passes move points after assembly)
+        nonpositive_cells: mesh.metrics.n_neg_vol,
         orphan_faces: m.stats.orphan_faces,
         core_cells: s.core_cells,
         pillow_hexes: s.pillow_hexes,

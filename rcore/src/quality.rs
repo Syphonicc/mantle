@@ -314,9 +314,12 @@ pub fn compute(m: &CutMesh) -> (Metrics, CellData) {
     (mt, CellData { centre: cc, vol, flags, max_skew, max_nonorth: max_no, aspect })
 }
 
-/// A cell whose only finding is non-orthogonality between 70 and 90 degrees (`checkMesh` reports it as 'severe' but the mesh passes).
+/// A cell whose only findings are non-orthogonality between 70 and 90 degrees (`checkMesh` reports it as 'severe' but the mesh passes) and/or
+/// aspect ratio above 1000 (`checkMesh` fails the mesh on it, but wall-resolved boundary layers have it by design: first height 1e-5 under a
+/// surface cell of 1e-2 is aspect 1000; solvers handle it).
 pub fn info_only(flags: u8, max_nonorth: f64) -> bool {
-    flags == F_NONORTH && max_nonorth < 90.0
+    let rest = flags & !F_ASPECT;
+    flags != 0 && (rest == 0 || (rest == F_NONORTH && max_nonorth < 90.0))
 }
 
 /// Smallest scaled corner Jacobian of a hexahedron (vertex order of the OpenFOAM hex model).

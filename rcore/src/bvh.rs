@@ -154,6 +154,38 @@ impl Bvh {
         false
     }
 
+    /// Original indices of all triangles within distance `r` of `q` (ascending).
+    pub fn within(&self, q: V, r: f64) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.tree.nodes.is_empty() {
+            return out;
+        }
+        let r2 = r * r;
+        let mut stack = [0u32; 128];
+        let mut sp = 1;
+        while sp > 0 {
+            sp -= 1;
+            let nd = &self.tree.nodes[stack[sp] as usize];
+            if box_d2(q, nd.lo, nd.hi) > r2 {
+                continue;
+            }
+            if nd.left == NONE {
+                for i in nd.start as usize..(nd.start + nd.count) as usize {
+                    let c = closest_pt_triangle(q, &self.tris[i]);
+                    if dot(sub(q, c), sub(q, c)) <= r2 {
+                        out.push(self.tree.order[i]);
+                    }
+                }
+            } else {
+                stack[sp] = nd.left;
+                stack[sp + 1] = nd.right;
+                sp += 2;
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// Closest hit within `max_dist` (inclusive), else None. Prunes with `max_dist` from the start.
     pub fn closest_within(&self, q: V, max_dist: f64) -> Option<Hit> {
         let mut best = (max_dist * max_dist, [f64::NAN; 3], NONE);

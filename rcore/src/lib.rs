@@ -59,3 +59,6 @@ pub mod pipeline;
 pub mod quality;
 pub mod report;
 pub mod foldfree;
+pub mod wallnormal;
+pub mod layerfix;
+pub mod conefield;

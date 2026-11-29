@@ -80,6 +80,9 @@ pub struct LayerOptions {
     /// structured fans: the wall nodes of columns whose foot lies on a sharp convex feature curve come from a 1D discretisation of that curve
     /// (see `edge_nodes`) instead of clustering feet by 3D proximity
     pub edge_nodes: bool,
+    /// Phong column feet (`wallnormal`): the last `0.5 hg` of every streamline is replaced by the straight segment to the wall point whose smooth
+    /// (crease-split) normal passes through it, and that point is the column foot (no collapse onto facet edges of faceted convex walls)
+    pub phong: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -94,7 +97,7 @@ pub fn fit_dy0(h: f64, n: usize, r: f64) -> f64 {
 }
 
 /// Heights of the column nodes (`n + 1` values from 0 to exactly `h`) and (growth used, first height, clamped).
-fn column_heights(h: f64, n: usize, dy0: f64, _growth_nominal: f64) -> (Vec<f64>, f64, f64, bool) {
+pub(crate) fn column_heights(h: f64, n: usize, dy0: f64, _growth_nominal: f64) -> (Vec<f64>, f64, f64, bool) {
     let sum = |r: f64, d: f64| if (r - 1.0).abs() < 1e-12 { d * n as f64 } else { d * (r.powi(n as i32) - 1.0) / (r - 1.0) };
     let (r, d, clamped);
     // solve r with the nominal first height
@@ -369,6 +372,11 @@ impl FaceBuilder {
 
 /// Outward faces of the (possibly collapsed) hexahedron `[l, u]` with consecutive duplicate nodes removed; faces with fewer than three
 /// distinct nodes are dropped. Entry 0 is the bottom (wall side) face.
+/// `hex_faces` for other modules (`layerfix`).
+pub(crate) fn hex_faces_pub(l: [u32; 4], u: [u32; 4]) -> Vec<(bool, Vec<u32>)> {
+    hex_faces(l, u)
+}
+
 fn hex_faces(l: [u32; 4], u: [u32; 4]) -> Vec<(bool, Vec<u32>)> {
     let mut raw: Vec<Vec<u32>> = vec![vec![l[3], l[2], l[1], l[0]], vec![u[0], u[1], u[2], u[3]]];
     for i in 0..4 {
@@ -416,14 +424,22 @@ pub struct HarmStats {
     pub fail_cap: usize,
     pub fail_far: usize,
     pub steps_mean: f64,
+    /// Phong feet (`LayerOptions::phong`): streamlines given a Phong foot / with no Phong solution (nearest-point foot kept)
+    pub phong_ok: usize,
+    pub phong_fail: usize,
 }
 
 impl HarmStats {
     pub fn json(&self) -> String {
-        format!(
+        let mut s = format!(
             "{{\"delta\": {:e}, \"hg\": {:e}, \"k\": {}, \"shell_d\": [{:e}, {:e}, {:e}], \"unknowns\": {}, \"ring_nodes\": {}, \"iters\": {}, \"rel_res\": {:e}, \"t_setup\": {:.3}, \"t_solve\": {:.3}, \"t_trace\": {:.3}, \"traced\": {}, \"fail\": {{\"gradient\": {}, \"leave\": {}, \"cap\": {}, \"far\": {}}}, \"steps_mean\": {:.2}}}",
             self.delta, self.hg, self.k, self.shell_d_min, self.shell_d_median, self.shell_d_max, self.unknowns, self.ring_nodes, self.iters, self.rel_res, self.t_setup, self.t_solve, self.t_trace, self.traced, self.fail_gradient, self.fail_leave, self.fail_cap, self.fail_far, self.steps_mean
-        )
+        );
+        if self.phong_ok + self.phong_fail > 0 {
+            s.pop();
+            s.push_str(&format!(", \"phong_ok\": {}, \"phong_fail\": {}}}", self.phong_ok, self.phong_fail));
+        }
+        s
     }
 }
 
@@ -535,6 +551,8 @@ pub struct TraceOut {
     /// 0 ok, 1 zero gradient, 2 left the grid band, 3 step cap, 4 ended far from the wall
     pub code: u8,
     pub steps: usize,
+    /// the wall end of the path is a Phong foot (`wallnormal`), used as the column foot
+    pub phong: bool,
 }
 
 impl Harmonic {
@@ -805,7 +823,7 @@ impl Harmonic {
         let mut p = [0, 1, 2].map(|d| v[d] + u[d] / un * first);
         let mut path = vec![v, p];
         let cap = (3.0 * self.delta / step) as usize + 50;
-        let fail = |code: u8, steps: usize| TraceOut { path: Vec::new(), code, steps };
+        let fail = |code: u8, steps: usize| TraceOut { path: Vec::new(), code, steps, phong: false };
         for it in 0..cap {
             let g1 = match self.descent(p) {
                 Ok(g) => g,
@@ -829,16 +847,55 @@ impl Harmonic {
                     return fail(4, it);
                 }
                 path.push(w);
-                return TraceOut { path, code: 0, steps: it + 1 };
+                return TraceOut { path, code: 0, steps: it + 1, phong: false };
             }
             path.push(pn);
             p = pn;
             if let Some((_, w, _)) = bvh.closest_within(p, 0.25 * hg) {
                 path.push(w);
-                return TraceOut { path, code: 0, steps: it + 1 };
+                return TraceOut { path, code: 0, steps: it + 1, phong: false };
             }
         }
         fail(3, cap)
+    }
+}
+
+#[derive(Clone, Default)]
+enum PhongTail {
+    #[default]
+    Skip,
+    Fail,
+    Ok(Vec<V3>),
+}
+
+/// Replace the part of a streamline closer than `db` to the wall by the straight segment from its point `q` at wall distance `db` to the Phong
+/// foot of `q`. Skipped for failed traces and paths that never get `db` away from the wall.
+fn phong_tail(t: &TraceOut, bvh: &Bvh, wn: &crate::wallnormal::WallNormals, db: f64) -> PhongTail {
+    if t.code != 0 || t.path.len() < 2 {
+        return PhongTail::Skip;
+    }
+    // a shell vertex whose nearest wall point is on a sharp convex edge lies in the edge's normal gap: its column is an edge spoke (nearest foot,
+    // straight), even if its streamline happens to end on a face next to the edge
+    let (d0, w0, t0) = bvh.closest(t.path[0]);
+    if wn.near_sharp(t0, w0, 1e-9 * d0.max(1e-300)) {
+        return PhongTail::Fail;
+    }
+    let dist: Vec<f64> = t.path.iter().map(|&p| bvh.closest(p).0).collect();
+    // last path point (from the shell end) still at least db from the wall
+    let Some(j) = (0..t.path.len() - 1).rev().find(|&j| dist[j] >= db) else { return PhongTail::Skip };
+    let (a, b) = (t.path[j], t.path[j + 1]);
+    let f = if dist[j] > dist[j + 1] { ((dist[j] - db) / (dist[j] - dist[j + 1])).clamp(0.0, 1.0) } else { 0.0 };
+    let q = [0, 1, 2].map(|d| a[d] + f * (b[d] - a[d]));
+    match wn.foot(bvh, q, 2.0 * db) {
+        Some((w, _, _)) => {
+            let mut path = t.path[..=j].to_vec();
+            if f > 0.0 {
+                path.push(q);
+            }
+            path.push(w);
+            PhongTail::Ok(path)
+        }
+        None => PhongTail::Fail,
     }
 }
 
@@ -853,8 +910,26 @@ fn harmonic_traces(hc: &HexCore, tris: &[Tri], bvh: &Bvh, opt: &LayerOptions) ->
     let (delta, sf) = if hc.rho > 0.0 { (hc.delta, Some(ShellField::new(bvh, &fwn, tris, hc.delta, hc.rho, hc.fillet_k))) } else { (dmax, None) };
     let h = Harmonic::build(bvh, &fwn, tris, delta, k, sf.as_ref());
     let t = Instant::now();
-    let tr = par_map(&sh.pts, |&p| h.trace(bvh, &fwn, p));
+    let mut tr = par_map(&sh.pts, |&p| h.trace(bvh, &fwn, p));
     let mut st = h.stats.clone();
+    if opt.phong {
+        let ang = if opt.feature_angle > 0.0 { opt.feature_angle } else { 25.0 };
+        let wn = crate::wallnormal::WallNormals::new(tris, ang);
+        // band: a quarter grid cell (below it the streamline is the nearest-point segment to the wall)
+        let db = 0.25 * h.hg;
+        let res = par_map(&tr, |t| phong_tail(t, bvh, &wn, db));
+        for (t, r) in tr.iter_mut().zip(res) {
+            match r {
+                PhongTail::Skip => {}
+                PhongTail::Fail => st.phong_fail += 1,
+                PhongTail::Ok(path) => {
+                    t.path = path;
+                    t.phong = true;
+                    st.phong_ok += 1;
+                }
+            }
+        }
+    }
     st.t_trace = t.elapsed().as_secs_f64();
     st.shell_d_min = dv[0];
     st.shell_d_median = dv[dv.len() / 2];
@@ -971,6 +1046,19 @@ fn mesh_key(st: &LayerStats) -> (usize, usize, usize, f64) {
 /// Build the boundary-layer mesh on top of a hex-core mesh. `hc.shell` must carry the mesh ids (`mesh_pid`, `mesh_face`).
 /// Degenerate layer-0 cells are repaired by merging wall nodes (`LayerOptions::repair_sj`), see there.
 pub fn build(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
+    // Phong feet: away from defects the columns are valid by construction, and the quality-driven column merges of the repair rounds can trade a
+    // few bad cells for many (fine sizing), while at colliding fans (thin trailing edges, feature corners) they are still what fixes them (coarse
+    // sizing). Both variants are built (manifold fixup only / with quality repairs) and the better one by `mesh_key` is kept: deterministic.
+    if opt.phong && opt.repair_sj > 0.0 {
+        let a = build_one(hc, tris, &LayerOptions { repair_sj: 0.0, ..opt.clone() });
+        let b = build_one(hc, tris, opt);
+        let pick_a = mesh_key(&a.stats) <= mesh_key(&b.stats);
+        return if pick_a { a } else { b };
+    }
+    build_one(hc, tris, opt)
+}
+
+fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
     let t0 = Instant::now();
     let bvh = Bvh::new(tris);
     let harmonic = opt.columns == Columns::Harmonic;
@@ -1714,6 +1802,15 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     });
     let _ = cols.iter().map(|c| c.tri).count();
     let mut cols = cols;
+    // Phong feet replace the nearest-point feet (feature snapping / edge nodes below still override them)
+    if opt.phong {
+        for (i, t) in traces.iter().enumerate() {
+            if t.phong {
+                let w = *t.path.last().unwrap();
+                cols[i] = Col { w, tri: bvh.closest(w).2 };
+            }
+        }
+    }
     let own_foot = continuous_feet(sh, &mut cols, traces, feat, opt);
     st.cont_cols = own_foot.iter().filter(|&&b| b).count();
     let (snapped, blended, n_corner, n_curve) = if opt.cont > 0 || !opt.features { (vec![false; nv], vec![false; nv], 0, 0) } else { feature_snap(sh, &mut cols, feat, bvh) };
@@ -1777,6 +1874,10 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
                 let lim = tol.max(opt.snap * norm(sub(sh.pts[pa], sh.pts[pb])));
                 // fans on a feature curve are exactly the columns of one edge node: no proximity merging with other columns
                 if (eid[pa] != NONE || eid[pb] != NONE) && eid[pa] != eid[pb] {
+                    continue;
+                }
+                // two Phong feet are spread like feet on the smooth wall: converging feet on a round nose are not a fan
+                if opt.phong && traces.get(pa).is_some_and(|t| t.phong) && traces.get(pb).is_some_and(|t| t.phong) {
                     continue;
                 }
                 if norm(sub(cols[pa].w, cols[pb].w)) <= lim {
@@ -1906,7 +2007,11 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     for &(a, _) in forced {
         cl_forced[wid[a as usize] as usize] = true;
     }
-    let is_curved = |i: usize| !traces.is_empty() && !fixed[i] && traces[i].code == 0 && csize[wid[i] as usize] <= cs_max && !cl_forced[wid[i] as usize] && !fs[i] && traces[i].path.len() >= 2;
+    // Phong mode: a traced column without a Phong foot ends in the normal gap of a sharp convex edge; its streamline approaches the edge along the
+    // wedge bisector, so its first cells would be degenerate next to a smooth-side column. It is a straight spoke to its shell vertex instead (the
+    // spokes of the shell vertices around an edge are ordered by angle: one marching direction per neighbouring cell, as in multiple-normal layers).
+    let edge_spoke = |i: usize| opt.phong && !traces.is_empty() && traces[i].code == 0 && !traces[i].phong;
+    let is_curved = |i: usize| !traces.is_empty() && !fixed[i] && traces[i].code == 0 && csize[wid[i] as usize] <= cs_max && !cl_forced[wid[i] as usize] && !fs[i] && traces[i].path.len() >= 2 && !edge_spoke(i);
     // Straight columns of one wall node (a fan of spokes) share their node fractions, computed for the mean spoke length of the fan: the cross-sections of
     // the stack are then homothetic copies about the wall node, the lateral faces between neighbouring spokes are planar and cell centres of
     // neighbouring cells stay aligned. (Per-column re-solves of the growth ratio gave neighbouring spokes different node radii, which is what
@@ -2885,7 +2990,7 @@ mod tests {
         let (hc, delta) = core(&tris, -1.5, 3.2, 6);
         let (nl, r) = (8usize, 1.2);
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false });
+        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
         let (s, m) = (&lm.stats, &lm.mesh);
         println!("layers: {}", s.json());
         assert_eq!(s.n_nonpositive, 0);
@@ -2951,7 +3056,7 @@ mod tests {
         let (hc, delta) = core(&tris, -1.0, 2.0, 5);
         let (nl, r) = (6usize, 1.2);
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 25.0, edge_nodes: true });
+        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 25.0, edge_nodes: true, phong: false });
         let (s, m) = (&lm.stats, &lm.mesh);
         assert!(s.edge_cols > 0 && s.edge_node_count > 0, "no columns on the cube edges");
         assert_eq!(s.edge_violations, 0, "non-consecutive edge nodes");
@@ -2968,7 +3073,7 @@ mod tests {
         let (hc, delta) = core(&tris, -1.0, 2.0, 5);
         let (nl, r) = (6usize, 1.2);
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false });
+        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
         let (s, m) = (&lm.stats, &lm.mesh);
         println!("layers cube: {}", s.json());
         assert!(s.prism > 0 && s.pyramid > 0, "no wedges / pyramids at the cube edges / corners");
@@ -3112,7 +3217,7 @@ mod tests {
         let (hc, _) = core(&tris, -1.0, 2.0, 6);
         let (nl, r) = (8usize, 1.25);
         let dy0 = fit_dy0(4.0 * 2.0 / 64.0, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: true, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false });
+        let lm = build(&hc, &tris, &LayerOptions { features: true, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
         let s = &lm.stats;
         println!("cross features: {}", s.json());
         assert_eq!(s.feat.mixed_corners, 8);
@@ -3125,7 +3230,7 @@ mod tests {
         let (hc, delta) = core(tris, org, size, l);
         let r = 1.25;
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false });
+        let lm = build(&hc, tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
         (lm, hc, dy0)
     }
 
@@ -3156,7 +3261,7 @@ mod tests {
         let (nl, r) = (8usize, 1.25);
         let delta = 4.0 * 2.0 / 64.0;
         let dy0 = fit_dy0(delta, nl, r);
-        let mk = |c| build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: c, smooth_sweeps: if c == Columns::Harmonic { 25 } else { 0 }, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false });
+        let mk = |c| build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: c, smooth_sweeps: if c == Columns::Harmonic { 25 } else { 0 }, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
         let (hm, nr) = (mk(Columns::Harmonic), mk(Columns::Nearest));
         println!("cross nearest : {}", nr.stats.json());
         println!("cross harmonic: {}", hm.stats.json());

@@ -941,7 +941,7 @@ impl CutMesh {
                 break;
             }
             self.stats.merge_passes += 1;
-            let (merged, um) = self.merge_pass(&bad, &vol, cap);
+            let (merged, um, _) = self.merge_pass(&bad, &vol, cap);
             unmerge = um;
             if merged == 0 {
                 break;
@@ -961,8 +961,16 @@ impl CutMesh {
         self.stats.cut_cells = self.cells.iter().filter(|c| c.cut).count();
     }
 
-    /// One agglomeration pass; returns (number of merges, bad cells left unmerged for lack of a valid partner).
-    fn merge_pass(&mut self, bad: &[bool], vol: &[f64], cap: u32) -> (usize, usize) {
+    /// One agglomeration pass with an external bad-cell mask (`merge_pass`); returns (merges, unmergeable, old cell -> new cell id).
+    pub fn merge_marked(&mut self, bad: &[bool], cap: u32) -> (usize, usize, Vec<u32>) {
+        let (_, vol, _) = self.quality(0.0);
+        // no point compaction: every vertex of a removed internal face is still on a remaining face, and point ids stay valid for the
+        // callers' tables (SU2 native cells, layer columns)
+        self.merge_pass(bad, &vol, cap)
+    }
+
+    /// One agglomeration pass; returns (number of merges, bad cells left unmerged for lack of a valid partner, old cell -> new cell id).
+    fn merge_pass(&mut self, bad: &[bool], vol: &[f64], cap: u32) -> (usize, usize, Vec<u32>) {
         let nc = self.cells.len();
         let (fg, cg) = self.foam_geom();
         let mut parent: Vec<u32> = (0..nc as u32).collect();
@@ -1064,7 +1072,7 @@ impl CutMesh {
             }
         }
         if merges == 0 {
-            return (0, unmergeable);
+            return (0, unmergeable, (0..nc as u32).collect());
         }
         // apply: group representative = smallest member
         let mut newid = vec![NONE; nc];
@@ -1113,7 +1121,7 @@ impl CutMesh {
         }
         self.faces = faces;
         self.cells = cells;
-        (merges, unmergeable)
+        (merges, unmergeable, newid)
     }
 }
 

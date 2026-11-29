@@ -112,7 +112,7 @@ fn main() {
             _ => panic!("unknown key {k}"),
         }
     }
-    let spec = MeshSpec { origin, size, lmax, h_surf, grade, h_max, delta, mode, opt, nlayers, dy0, growth, snap, repair_sj, features: features_on, cont: cont_mode, cont_rings, zip: zip_on, columns, hg_k, feature_angle, edge_nodes, smooth, write_foam: true, write_su2: true, write_shell_quads: true, curvature, curv: rcore::sizing::CurvOptions { c: curv_c, ..Default::default() }, extra_levels: 3, grade_z, grade_fac };
+    let spec = MeshSpec { origin, size, lmax, h_surf, grade, h_max, delta, mode, opt, nlayers, dy0, growth, snap, repair_sj, features: features_on, cont: cont_mode, cont_rings, zip: zip_on, columns, hg_k, feature_angle, edge_nodes, phong: false, layer_untangle: false, relax_first: false, smooth, write_foam: true, write_su2: true, write_shell_quads: true, curvature, curv: rcore::sizing::CurvOptions { c: curv_c, ..Default::default() }, extra_levels: 3, grade_z, grade_fac };
     match pipeline::run(&tris, &spec, &out) {
         Ok(r) => println!("{}", r.json),
         Err(e) => {

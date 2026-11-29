@@ -16,8 +16,10 @@ Closed STL surface in, hybrid CFD mesh out (boundary layers + hex core, OpenFOAM
 Defaults come from the STL bounding box (length Lb): `--preset medium` (surface size Lb/48; coarse Lb/32, fine Lb/80),
 layer thickness 4 h_surf, 12 layers (growth 1.2), cubic domain of side about 5 Lb centred on the body, filleted shell.
 For thin bodies (wings) the sizing is capped from an estimated thickness so the layer stack stays below half the local thickness.
-Shallow facet edges of a coarse tessellation (below `--feature-angle`, default 25 deg) are treated as a smooth wall;
-only sharper edges get fans (prisms / pyramids) of merged wall nodes. Explicit flags override the preset. The input must be a closed,
+Facet edges turning less than `--feature-angle` (default 60 deg) are treated as a smooth wall: layer columns leave along smoothed
+(Phong) wall normals, so a coarsely faceted leading edge still gets evenly spread first cells. Sharper edges get structured fans with one
+layer direction per neighbouring cell (prisms / pyramids). Where a layer cell cannot be valid at the requested first height (wing-tip
+trailing-edge corners at y+ ~ 1), the first height of those few columns is raised (counts in `mantle_summary.json`, key `relax_first`). Explicit flags override the preset. The input must be a closed,
 consistently oriented (outward normals) surface; units are kept.
 
 ## Example geometries
