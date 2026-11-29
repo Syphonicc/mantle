@@ -23,6 +23,13 @@ The Rust core has **no external dependencies** (std only); please keep it that w
 - Every claim about mesh quality should come with numbers: `checkMesh` verdict, non-positive cell count, minimum scaled Jacobian, and, where relevant, a solver run (OpenFOAM or SU2).
 - Generated meshes and solver output stay out of git (see `.gitignore`).
 
-## License
+## License and Contributor License Agreement
 
-By contributing you agree that your contributions are licensed under the [Apache-2.0](LICENSE) license.
+mantle is licensed under [Apache-2.0](LICENSE). Before your first pull request can be merged, please read the
+[Contributor License Agreement](CLA.md) and sign it by ticking the CLA box at the bottom of the pull request template, or by
+adding this comment to your pull request:
+
+> I have read the mantle CLA (version 1.0) and I agree to its terms. I am signing as an individual.
+
+You keep the copyright in your work, and every accepted contribution stays available under Apache-2.0. Contributing on behalf of
+an employer? See section 9 of the CLA.

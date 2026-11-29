@@ -28,11 +28,11 @@ mantle is an open-source mesh generator for viscous CFD. It reads an STL and wri
 
 ## Highlights
 
-- 🧱 **100 % of first cells on spec at y+ ≈ 1** in 2D, where snappyHexMesh with default settings collapses every layer ([details](#y-1-against-snappyhexmesh)).
-- 🎯 **Closer to NASA reference data than Gmsh** at equal refinement on the NACA 0012 (Cl/Cd, [details](#against-gmsh)).
-- 🧩 **Dirty STL in**: inside/outside from fast winding numbers; holes, folds and overlapping parts are handled or reported, never silently meshed through.
-- 🔀 **One mesh, two solvers**: native OpenFOAM polyMesh and native SU2, both checked with `checkMesh` and `SU2_CFD`.
-- ⚡ **Rust core with zero dependencies**: tri-dexel inside/outside of 16.8M points in 0.26 s.
+- **100 % of first cells on spec at y+ ≈ 1** in 2D, where snappyHexMesh with default settings collapses every layer ([details](#y-1-against-snappyhexmesh)).
+- **Closer to NASA reference data than Gmsh** at equal refinement on the NACA 0012 (Cl/Cd, [details](#against-gmsh)).
+- **Dirty STL in**: inside/outside from fast winding numbers; holes, folds and overlapping parts are handled or reported, never silently meshed through.
+- **One mesh, two solvers**: native OpenFOAM polyMesh and native SU2, both checked with `checkMesh` and `SU2_CFD`.
+- **Rust core with zero dependencies**: tri-dexel inside/outside of 16.8M points in 0.26 s.
 
 ## Quick start
 
@@ -213,7 +213,7 @@ Test bodies: sphere, sphere ∪ torus (intersecting, i.e. a dirty soup), and a s
 
 ## Contributing
 
-Test geometries that break your current mesher (or mantle) are the most valuable contribution right now. Open a [geometry request](https://github.com/Syphonicc/mantle/issues/new?template=geometry_request.md) or see [CONTRIBUTING.md](CONTRIBUTING.md).
+Test geometries that break your current mesher (or mantle) are the most valuable contribution right now. Open a [geometry request](https://github.com/Syphonicc/mantle/issues/new?template=geometry_request.md) or see [CONTRIBUTING.md](CONTRIBUTING.md). Code contributions need a one-time signature of the [Contributor License Agreement](CLA.md).
 
 If mantle is useful or interesting to you, a ⭐ on GitHub helps others find it.
 
