@@ -26,20 +26,22 @@ The sizing is mantle's automatic sizing for each STL; the other meshers get the 
 
 | Case | Mesher | Wall on target | Collapsed | Layers | Negative cells | checkMesh | Cells |
 |---|---|---|---|---|---|---|---|
-| M6 default | **mantle** | **100 %** | **0 %** | 12 / 12 | 0 | 1 failed check: 3 faces skewness 4.4 (> 4), at the mirrored root notch | 349k |
+| M6 default | **mantle** | **99.99 %** | **0 %** | 12 / 12 | 0 | 1 failed check: 2 faces skewness 5.1 (> 4) | 349k |
 | | snappyHexMesh, best of 6 configurations (C) | 31 % | 40 % | 5.3 / 12 | 0 | Mesh OK | 114k |
 | | snappyHexMesh, tutorial settings (A) | 27 % | 43 % | 5.7 / 12 | 0 | Mesh OK | 118k |
 | | cfMesh | 0 % (first cell 0.29 × dy0) | 0 % | – | 0 | 1 failed check: 2012 faces skewness > 4 (max 18) | 191k |
-| M6 y+1 | **mantle** | **99.998 %** | **0 %** | 29 / 29 | 11 (wing-tip trailing-edge corners) | failed (negative cells; aspect ratio > 1000 is expected at y+ 1) | 614k |
+| M6 y+1 | **mantle** | **94.9 %** | 4.2 % (first cell raised at the thin trailing edge to keep cells valid) | 29 / 29 | 11 (wing-tip trailing-edge corners) | failed (negative cells; aspect ratio > 1000 is expected at y+ 1) | 614k |
 | | snappyHexMesh, best of 6 | 0 % | 100 % | 3.5 / 29 (best) | 0 | Mesh OK | 96k |
 | | cfMesh | 13 % | 61 % | – | 31,350 | failed | 391k |
-| Wing 2 default | **mantle** | **99.7 %** | **0 %** | 12 / 12 | 0 | **Mesh OK** | 299k |
+| Wing 2 default | **mantle** | **99.99 %** | **0 %** | 12 / 12 | 0 | **Mesh OK** | 299k |
 | | snappyHexMesh (C) | 65 % | 18 % | 8.6 / 12 | 0 | Mesh OK | 127k |
 | | snappyHexMesh (A) | 42 % | 32 % | 7.1 / 12 | 0 | Mesh OK | 115k |
 | | cfMesh | 0 % (first cell 0.28 × dy0) | 0 % | – | 0 | 1 failed check (skewness) | 159k |
-| Wing 2 y+1 | **mantle** | **99.9 %** | **0 %** | 27 / 27 | 10 (wing-tip trailing-edge corners) | failed (as M6 y+1) | 491k |
+| Wing 2 y+1 | **mantle** | **99.9 %** | **0 %** | 27 / 27 | 6 (wing-tip trailing-edge corners) | failed (as M6 y+1) | 491k |
 | | snappyHexMesh (A, best) | 0 % | 100 % | 2.6 / 27 | 0 | Mesh OK | 78k |
 | | cfMesh | 77 % | 13 % | – | 6,927 | failed | 306k |
+
+**Correction (30 Nov 2026).** An earlier version of this table listed 99.998 % on target for mantle at M6 y+1. That number came from a run without the local first-height relaxation, while the 11 negative cells came from a run with it. With the default settings (relaxation on) 95 % of the wall is on target: at the thin trailing edge, where the wing is thinner than the layer stack, mantle raises the first cell to keep the cells valid. With `--relax-first off` 99.998 % is on target but 76 cells are negative. The relaxation is now kept only where it reduces the cells OpenFOAM counts as invalid, which also moved the second wing at default sizing from 99.7 % to 99.99 %. Since then the shell quads are also smoothed by default (`--shell-centroid 10`, fewer skewed layer cells); the table is for that build.
 
 **Reading the table honestly**
 

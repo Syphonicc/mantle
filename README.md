@@ -28,8 +28,8 @@ mantle is an open-source mesh generator for viscous CFD. It reads an STL and wri
 
 ## Highlights
 
-- **3D, ONERA M6 at y+ ≈ 1: 99.998 % of the wall gets the requested first cell**, against 0 % for snappyHexMesh (best of 6 tuned configurations: layers collapse) and 13 % for cfMesh ([details](#3d-head-to-head-onera-m6-and-a-second-wing)).
-- **3D, untuned second wing at default sizing: 99.7 % of the wall on target and `checkMesh` "Mesh OK"**, against 65 % for the best snappyHexMesh configuration.
+- **3D, ONERA M6 at y+ ≈ 1: 95 % of the wall gets the requested first cell** (the rest is the thin trailing edge, where mantle raises the first cell locally to keep the cells valid), against 0 % for snappyHexMesh (best of 6 tuned configurations: layers collapse) and 13 % for cfMesh ([details](#3d-head-to-head-onera-m6-and-a-second-wing)).
+- **3D, untuned second wing at default sizing: 99.99 % of the wall on target and `checkMesh` "Mesh OK"**, against 65 % for the best snappyHexMesh configuration.
 - **100 % of first cells on spec at y+ ≈ 1** in 2D, where snappyHexMesh with default settings collapses every layer ([details](#y-1-against-snappyhexmesh)).
 - **Closer to NASA reference data than Gmsh** at equal refinement on the NACA 0012 (Cl/Cd, [details](#against-gmsh)).
 - **Dirty STL in**: inside/outside from fast winding numbers; holes, folds and overlapping parts are handled or reported, never silently meshed through.
@@ -124,10 +124,10 @@ both mesh shrinkers) and its best result is shown. Full tables, settings and com
 
 | Case | mantle | snappyHexMesh (best of 6) | cfMesh |
 |---|---|---|---|
-| ONERA M6, 12 layers | **100 %** on target, 12/12 layers | 31 % (40 % of the wall without layers), 5.3/12 layers | 0 % (first cell 0.3x), 2012 skewed faces |
-| ONERA M6, y+ = 1, 29 layers | **99.998 %**, 29/29 layers, 11 invalid cells | 0 % (layers collapse), best 3.5/29 layers | 13 %, 31,350 negative cells |
-| Second wing (NACA 4412, untuned), 12 layers | **99.7 %**, `checkMesh` "Mesh OK" | 65 %, 8.6/12 layers | 0 % (first cell 0.3x) |
-| Second wing, y+ = 1, 27 layers | **99.9 %**, 10 invalid cells | 0 %, 2.6/27 layers | 77 %, 6,927 negative cells |
+| ONERA M6, 12 layers | **99.99 %** on target, 12/12 layers | 31 % (40 % of the wall without layers), 5.3/12 layers | 0 % (first cell 0.3x), 2012 skewed faces |
+| ONERA M6, y+ = 1, 29 layers | **94.9 %**, 29/29 layers, 11 invalid cells (first cell raised at the thin trailing edge) | 0 % (layers collapse), best 3.5/29 layers | 13 %, 31,350 negative cells |
+| Second wing (NACA 4412, untuned), 12 layers | **99.99 %**, `checkMesh` "Mesh OK" | 65 %, 8.6/12 layers | 0 % (first cell 0.3x) |
+| Second wing, y+ = 1, 27 layers | **99.9 %**, 6 invalid cells | 0 %, 2.6/27 layers | 77 %, 6,927 negative cells |
 
 Being fair about it: snappyHexMesh always produced a valid mesh, because it removes layers wherever they would break its quality rules.
 mantle keeps the layers, and at y+ = 1 still leaves about ten invalid cells (0.002 % of cells) at the wing-tip trailing-edge corners, where
@@ -201,7 +201,7 @@ Test bodies: sphere, sphere ∪ torus (intersecting, i.e. a dirty soup), and a s
 | Inside/outside of 16.8M grid nodes on a 21k-triangle dirty soup | 0.26 s CPU (tri-dexel + fast winding fallback); 0.125 s GPU; 100 % agreement with exact winding numbers |
 | Octree, 14.4M leaves, strict 2:1 balance | 24 s; 0 balance violations; exact surface crossings to 1e-16 |
 | Hex core + pillow layer on the shell | Min scaled Jacobian 0.50 / 0.37 / 0.50; 0 cells below 0.2; default `checkMesh` reports "Mesh OK"; SU2 loads clean |
-| Boundary layers on wings (smoothed wall normals, multi-direction fans at sharp edges, local first-height relaxation) | ONERA M6 and a NACA 4412 wing: first cell on target over 99.7-100 % of the wall at 12 layers and over 99.9 % at y+ ≈ 1 (27-29 layers); 0 invalid cells at default sizing |
+| Boundary layers on wings (smoothed wall normals, multi-direction fans at sharp edges, local first-height relaxation) | ONERA M6 and a NACA 4412 wing: first cell on target over 99.99-100 % of the wall at 12 layers and over 95-99.9 % at y+ ≈ 1 (27-29 layers); 0 invalid cells at default sizing |
 | Boundary layers (12 layers, harmonic streamline columns, filleted shell) | Sphere and cube: 0 inverted cells, first cell on spec, prism/pyramid fans at the cube edges, "Mesh OK" in 2–4 s. Sphere ∪ torus and two intersecting boxes: 0 inverted cells, but a few flagged faces at the junction (see Limitations). SA RANS smoke test in SU2 converges 1e-5 → 1e-8 in 300 iterations |
 | `mantle` command line | STL (ASCII or binary) in → OpenFOAM case + SU2 mesh + JSON summary out, with automatic sizing and first cell from target y+ |
 

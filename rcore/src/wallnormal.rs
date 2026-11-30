@@ -120,6 +120,11 @@ impl WallNormals {
         WallNormals { tris: tris.to_vec(), cn, sharp }
     }
 
+    /// Some sharp or open edge of a triangle within `tol` of `w` lies within `tol` of `w`.
+    pub fn sharp_within(&self, bvh: &Bvh, w: V3, tol: f64) -> bool {
+        bvh.within(w, tol).into_iter().any(|j| self.near_sharp(j, w, tol))
+    }
+
     /// The point `w` of triangle `t` lies within `tol` of a sharp or open edge of that triangle.
     pub fn near_sharp(&self, t: u32, w: V3, tol: f64) -> bool {
         let tr = &self.tris[t as usize];

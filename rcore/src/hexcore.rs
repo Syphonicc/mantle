@@ -98,6 +98,12 @@ pub struct Options {
     /// maximum projection distance in leaf edges
     pub max_proj_h: f64,
     pub smooth_iters: usize,
+    /// centroidal smoothing sweeps of the shell after the pillow optimisation: every vertex moves to the area-weighted mean of the centroids
+    /// of its quads (projected onto the shell), so the line between the centres of two neighbouring quads crosses their shared edge near
+    /// its middle (low OpenFOAM skewness in every layer above it); a move is kept when the incident pillow hexes keep a min corner scaled
+    /// Jacobian of at least min(before, 0.3); vertices of sharp-edge fans and their quad neighbours are not moved; stops early when no move is kept. 10 measured best on the ONERA M6 (30 over-smooths at the
+    /// trailing-edge fans: the shell improves further but the wall quads at the edge get worse); 0 = off
+    pub shell_centroid: usize,
     /// fraction by which core-boundary vertices are moved towards their targets (0 = off)
     pub core_move: f64,
     pub max_rounds: usize,
@@ -151,7 +157,7 @@ pub enum Untangler {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { delta: 0.0, gamma: 0.3, theta_max: 60.0, max_proj_h: 2.5, smooth_iters: 5, core_move: 0.0, max_rounds: 5, sj_remove: 0.0, max_removed_frac: 0.03, remove_all_incident: false, opt_sweeps: 30, opt_core: true, opt_ring: false, opt_init: true, opt_cap: 0.5, opt_min_step: 0.02, fillet: 0.0, fillet_k: 8.0, graded_shell: false, pillow_init: PillowInit::ClosestPoint, untangler: Untangler::Local }
+        Options { delta: 0.0, gamma: 0.3, theta_max: 60.0, max_proj_h: 2.5, smooth_iters: 5, shell_centroid: 0, core_move: 0.0, max_rounds: 5, sj_remove: 0.0, max_removed_frac: 0.03, remove_all_incident: false, opt_sweeps: 30, opt_core: true, opt_ring: false, opt_init: true, opt_cap: 0.5, opt_min_step: 0.02, fillet: 0.0, fillet_k: 8.0, graded_shell: false, pillow_init: PillowInit::ClosestPoint, untangler: Untangler::Local }
     }
 }
 
@@ -1708,6 +1714,62 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
                 ps[i] = best.1;
             }
         }
+        }
+        if opt.shell_centroid > 0 {
+            // fan vertices of sharp convex edges (nearest wall point on an edge: direction to it more than 10 deg off the triangle normal) and
+            // their quad neighbours stay: moving them changes the fans of thin trailing edges, whose first cells at y+ ~ 1 then fold
+            let fan: Vec<bool> = par_map(&(0..nbv).collect::<Vec<usize>>(), |&i| {
+                let (d, w, t) = bvh.closest(ps[i]);
+                if d < 1e-300 {
+                    return false;
+                }
+                let tr = &tris[t as usize];
+                let n = cross(sub(tr[1], tr[0]), sub(tr[2], tr[0]));
+                let nl = norm(n);
+                nl > 1e-300 && (dot(sub(ps[i], w), n) / (d * nl)).abs() < 10f64.to_radians().cos()
+            });
+            let mut frozen = vec![false; nbv];
+            for h in &hexq {
+                if h.iter().any(|&v| fan[v as usize]) {
+                    for &v in h {
+                        frozen[v as usize] = true;
+                    }
+                }
+            }
+            for _ in 0..opt.shell_centroid {
+                let cand: Vec<Option<V3>> = par_map(&(0..nbv).collect::<Vec<usize>>(), |&i| {
+                    if unproj[i] || frozen[i] || inc[i].is_empty() {
+                        return None;
+                    }
+                    let (mut c, mut aw) = ([0.0; 3], 0.0);
+                    for &q in &inc[i] {
+                        let h = &hexq[q as usize];
+                        let p: [V3; 4] = std::array::from_fn(|t| ps[h[t] as usize]);
+                        for (a, b, d) in [(0, 1, 2), (0, 2, 3)] {
+                            let ar = 0.5 * norm(cross(sub(p[b], p[a]), sub(p[d], p[a])));
+                            c = add(c, scale(add(add(p[a], p[b]), p[d]), ar / 3.0));
+                            aw += ar;
+                        }
+                    }
+                    (aw > 1e-300).then(|| project(&sf, scale(c, 1.0 / aw)).t)
+                });
+                let mut moved = 0usize;
+                for i in 0..nbv {
+                    let Some(cp) = cand[i] else { continue };
+                    let (old, po) = (local(i, &xs, &ps), ps[i]);
+                    ps[i] = cp;
+                    if local(i, &xs, &ps) < old.min(0.3) {
+                        ps[i] = po;
+                        st.smooth_rejected += 1;
+                    } else {
+                        st.smooth_accepted += 1;
+                        moved += 1;
+                    }
+                }
+                if moved == 0 {
+                    break;
+                }
+            }
         }
         st.unprojected = unproj.iter().filter(|&&u| u).count();
         let (a_min, a_hist, a_mean) = hist(&xs, &ps);

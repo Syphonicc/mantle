@@ -83,6 +83,9 @@ pub struct LayerOptions {
     /// Phong column feet (`wallnormal`): the last `0.5 hg` of every streamline is replaced by the straight segment to the wall point whose smooth
     /// (crease-split) normal passes through it, and that point is the column foot (no collapse onto facet edges of faceted convex walls)
     pub phong: bool,
+    /// fan spokes at sharp convex edges leave their edge node in the plane normal to the edge and turn towards their shell vertex over the
+    /// first `FAN_BEND` of their length (regular, planar fan near the wall; the spanwise offset of the shell vertex is taken up higher)
+    pub fan_bend: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -367,6 +370,17 @@ impl FaceBuilder {
         let f = self.faces.len() as u32 - 1;
         self.fmap.insert(key, f);
         f
+    }
+}
+
+/// Hexahedron corners / SU2 native element (type 13 prism, 14 pyramid; nodes as the assembly writes them) of the layer cell `[l, u]`, as `build`
+/// assigns them; both `None` for polyhedra. For passes that rebuild layer cells (`fanrefine`).
+pub(crate) fn cell_kind_pub(l: [u32; 4], u: [u32; 4]) -> (Option<[u32; 8]>, Option<(u8, [u32; 8])>) {
+    match classify(l, u) {
+        Kind::Hex => (Some([l[0], l[1], l[2], l[3], u[0], u[1], u[2], u[3]]), None),
+        Kind::Prism(g) => (None, Some((13, [g[0], g[2], g[1], g[3], g[5], g[4], 0, 0]))),
+        Kind::Pyramid(pp) => (None, Some((14, [pp[0], pp[1], pp[2], pp[3], pp[4], 0, 0, 0]))),
+        Kind::Poly => (None, None),
     }
 }
 
@@ -1786,6 +1800,9 @@ fn layer_cell_sj(pts: &[V3], l: [u32; 4], u: [u32; 4]) -> f64 {
     }
 }
 
+/// fraction of a fan spoke's length over which it turns from the edge-normal plane to its chord (`LayerOptions::fan_bend`)
+const FAN_BEND: f64 = 0.3;
+
 fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)], fs: &[bool], traces: &[TraceOut], feat: &Features, polish: bool) -> (LayerMesh, Vec<(u32, u32)>, Vec<u32>) {
     let t0 = Instant::now();
     let mut bad_pairs: Vec<(u32, u32)> = Vec::new();
@@ -2036,7 +2053,39 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
             let lref = if single { h } else { ls.0 / ls.1 as f64 };
             let first = if single { straight_first(bvh, w, dv, h, n, opt.dy0) } else { opt.dy0 };
             let (s, r, d, clamped) = column_heights(lref, n, first, opt.growth);
-            let nodes = (1..n).map(|k| [0, 1, 2].map(|c| w[c] + dv[c] * (s[k] / lref))).collect();
+            // fan spoke: direction rotates from the edge-normal plane (d0) to the chord over the first FAN_BEND of the length
+            let bend = (opt.fan_bend && !single && h > 1e-300).then(|| feat.nearest_curve(w, 1e-6 * h.max(1e-300))).flatten().and_then(|hit| {
+                let c = &feat.curves[hit.curve];
+                if c.kind != crate::features::Kind::Convex || hit.seg + 1 >= c.pts.len() {
+                    return None;
+                }
+                let t = sub(c.pts[hit.seg + 1], c.pts[hit.seg]);
+                let tl = norm(t);
+                if tl < 1e-300 {
+                    return None;
+                }
+                let t = [t[0] / tl, t[1] / tl, t[2] / tl];
+                let dh = [dv[0] / h, dv[1] / h, dv[2] / h];
+                let a = dot(dh, t);
+                let d0 = [dh[0] - a * t[0], dh[1] - a * t[1], dh[2] - a * t[2]];
+                let l0 = norm(d0);
+                (l0 > 1e-6).then(|| ([d0[0] / l0, d0[1] / l0, d0[2] / l0], dh))
+            });
+            let nodes = (1..n)
+                .map(|k| {
+                    let sk = s[k] / lref * h;
+                    match bend {
+                        Some((d0, dh)) => {
+                            let x = (sk / (FAN_BEND * h)).min(1.0);
+                            let b = x * x * (3.0 - 2.0 * x);
+                            let u = [0, 1, 2].map(|c| (1.0 - b) * d0[c] + b * dh[c]);
+                            let ul = norm(u).max(1e-300);
+                            [0, 1, 2].map(|c| w[c] + sk * u[c] / ul)
+                        }
+                        None => [0, 1, 2].map(|c| w[c] + dv[c] * (s[k] / lref)),
+                    }
+                })
+                .collect();
             ColOut { nodes, len: h, r, d, clamped, first_dist: 0.0, first_len: 0.0, curved: false }
         };
         let p1 = o.nodes.first().copied().unwrap_or(v);
@@ -2990,7 +3039,7 @@ mod tests {
         let (hc, delta) = core(&tris, -1.5, 3.2, 6);
         let (nl, r) = (8usize, 1.2);
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
+        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, fan_bend: false });
         let (s, m) = (&lm.stats, &lm.mesh);
         println!("layers: {}", s.json());
         assert_eq!(s.n_nonpositive, 0);
@@ -3056,7 +3105,7 @@ mod tests {
         let (hc, delta) = core(&tris, -1.0, 2.0, 5);
         let (nl, r) = (6usize, 1.2);
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 25.0, edge_nodes: true, phong: false });
+        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 25.0, edge_nodes: true, phong: false, fan_bend: false });
         let (s, m) = (&lm.stats, &lm.mesh);
         assert!(s.edge_cols > 0 && s.edge_node_count > 0, "no columns on the cube edges");
         assert_eq!(s.edge_violations, 0, "non-consecutive edge nodes");
@@ -3073,7 +3122,7 @@ mod tests {
         let (hc, delta) = core(&tris, -1.0, 2.0, 5);
         let (nl, r) = (6usize, 1.2);
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
+        let lm = build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Nearest, smooth_sweeps: 0, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, fan_bend: false });
         let (s, m) = (&lm.stats, &lm.mesh);
         println!("layers cube: {}", s.json());
         assert!(s.prism > 0 && s.pyramid > 0, "no wedges / pyramids at the cube edges / corners");
@@ -3217,7 +3266,7 @@ mod tests {
         let (hc, _) = core(&tris, -1.0, 2.0, 6);
         let (nl, r) = (8usize, 1.25);
         let dy0 = fit_dy0(4.0 * 2.0 / 64.0, nl, r);
-        let lm = build(&hc, &tris, &LayerOptions { features: true, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
+        let lm = build(&hc, &tris, &LayerOptions { features: true, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, fan_bend: false });
         let s = &lm.stats;
         println!("cross features: {}", s.json());
         assert_eq!(s.feat.mixed_corners, 8);
@@ -3230,7 +3279,7 @@ mod tests {
         let (hc, delta) = core(tris, org, size, l);
         let r = 1.25;
         let dy0 = fit_dy0(delta, nl, r);
-        let lm = build(&hc, tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
+        let lm = build(&hc, tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: Columns::Harmonic, smooth_sweeps: 25, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, fan_bend: false });
         (lm, hc, dy0)
     }
 
@@ -3261,7 +3310,7 @@ mod tests {
         let (nl, r) = (8usize, 1.25);
         let delta = 4.0 * 2.0 / 64.0;
         let dy0 = fit_dy0(delta, nl, r);
-        let mk = |c| build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: c, smooth_sweeps: if c == Columns::Harmonic { 25 } else { 0 }, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false });
+        let mk = |c| build(&hc, &tris, &LayerOptions { features: false, cont: 0, cont_rings: 3, zip: false, n: nl, dy0, growth: r, snap: 0.4, repair_sj: 0.05, columns: c, smooth_sweeps: if c == Columns::Harmonic { 25 } else { 0 }, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, fan_bend: false });
         let (hm, nr) = (mk(Columns::Harmonic), mk(Columns::Nearest));
         println!("cross nearest : {}", nr.stats.json());
         println!("cross harmonic: {}", hm.stats.json());

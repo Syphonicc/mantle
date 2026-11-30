@@ -54,11 +54,22 @@ pub struct MeshSpec {
     /// extra levels needed); combined with `curvature` by taking the minimum
     pub grade_z: Option<f64>,
     pub grade_fac: f64,
+    /// feature refinement: triangles within the layer thickness of a sharp edge (turn above `feature_angle`, default 60) get the surface size
+    /// `edge_refine * h_surf` (needs the graded shell); `None` = off
+    pub edge_refine: Option<f64>,
+    /// split the shell quads of sharp convex edge fans whose spokes turn by more than this many degrees (`fansplit`); `None` = off
+    pub fan_split: Option<f64>,
+    /// align the shell vertices of sharp convex edge fans with the edge (rows at one arc length, equal fan angles; `fanalign`)
+    pub fan_align: (bool, bool),
+    /// fan spokes leave the edge in the edge-normal plane (`LayerOptions::fan_bend`)
+    pub fan_bend: bool,
+    /// wall-defined sub-spokes in sharp-edge fans with sectors wider than this many degrees (`fanrefine`); `None` = off
+    pub fan_refine: Option<f64>,
 }
 
 impl Default for MeshSpec {
     fn default() -> Self {
-        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5 }
+        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None }
     }
 }
 
@@ -155,20 +166,50 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         lvl = lvl.max(spec.lmax + ((cs / hmin).log2().ceil().max(0.0) as u8).min(spec.extra_levels));
         sf.tri_h = Some(th);
     }
+    if let Some(fe) = spec.edge_refine {
+        let fine = fe.clamp(1e-3, 1.0);
+        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
+        let wn = crate::wallnormal::WallNormals::new(tris, ang);
+        let bvh = crate::bvh::Bvh::new(tris);
+        let mut th = sf.tri_h.take().unwrap_or_else(|| vec![h_surf; tris.len()]);
+        let near: Vec<bool> = crate::tree::par_map(tris, |t| {
+            let c = [0, 1, 2].map(|d| (t[0][d] + t[1][d] + t[2][d]) / 3.0);
+            wn.sharp_within(&bvh, c, delta)
+        });
+        for (h, &nr) in th.iter_mut().zip(&near) {
+            if nr {
+                *h = h.min(h_surf * fine);
+            }
+        }
+        let cs = spec.size / (1u64 << spec.lmax) as f64;
+        let hmin = th.iter().cloned().fold(f64::INFINITY, f64::min);
+        lvl = lvl.max(spec.lmax + ((cs / hmin).log2().ceil().max(0.0) as u8).min(spec.extra_levels));
+        sf.tri_h = Some(th);
+    }
     let t_sizing = t0.elapsed().as_secs_f64();
     let oc = Octree::build_clipped(tris, spec.origin, spec.size, lvl, &sf, 0, spec.mode, Clip::Shell { delta });
     let t_octree = t0.elapsed().as_secs_f64();
     let viol = oc.balance_violations();
 
     let t = Instant::now();
-    let hc = hexcore::build(&oc, tris, &opt);
+    let mut hc = hexcore::build(&oc, tris, &opt);
+    if (spec.fan_align.0 || spec.fan_align.1) && nlayers > 0 {
+        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
+        let fa = crate::fanalign::align_fans(&mut hc, tris, ang, spec.fan_align.0, spec.fan_align.1);
+        eprintln!("fan_align {}", fa.json());
+    }
+    if let (Some(md), true) = (spec.fan_split, nlayers > 0) {
+        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
+        let fs = crate::fansplit::split_fans(&mut hc, tris, ang, md);
+        eprintln!("fan_split {}", fs.json());
+    }
     let t_hexcore = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let lm = (nlayers > 0).then(|| {
         if dy0 <= 0.0 {
             dy0 = layers::fit_dy0(delta, nlayers, growth);
         }
-        layers::build(&hc, tris, &LayerOptions { features: spec.features, cont: spec.cont, cont_rings: spec.cont_rings, zip: spec.zip, n: nlayers, dy0, growth, snap: spec.snap, repair_sj: spec.repair_sj, columns, hg_k: spec.hg_k, feature_angle: spec.feature_angle, edge_nodes: spec.edge_nodes, phong: spec.phong, smooth_sweeps: if spec.smooth >= 0 { spec.smooth as usize } else if columns == Columns::Harmonic { 25 } else { 0 } })
+        layers::build(&hc, tris, &LayerOptions { features: spec.features, cont: spec.cont, cont_rings: spec.cont_rings, zip: spec.zip, n: nlayers, dy0, growth, snap: spec.snap, repair_sj: spec.repair_sj, columns, hg_k: spec.hg_k, feature_angle: spec.feature_angle, edge_nodes: spec.edge_nodes, phong: spec.phong, fan_bend: spec.fan_bend, smooth_sweeps: if spec.smooth >= 0 { spec.smooth as usize } else if columns == Columns::Harmonic { 25 } else { 0 } })
     });
     let mut lm = lm;
     let fix = match lm.as_mut() {
@@ -189,6 +230,10 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         Some(l) if spec.relax_first => Some(crate::layerfix::merge_invalid_layer_cells(l, 6, 4)),
         _ => None,
     };
+    if let (Some(l), Some(md)) = (lm.as_mut(), spec.fan_refine) {
+        let fr = crate::fanrefine::refine_fans(&hc, l, md);
+        eprintln!("fan_refine {}", fr.json());
+    }
     let t_layers = t.elapsed().as_secs_f64();
     let (m, s) = (lm.as_ref().map_or(&hc.mesh, |l| &l.mesh), &hc.stats);
 

@@ -25,6 +25,8 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --fillet F           shell fillet radius at concave creases, in units of delta (default 1.0; 0 = plain offset)
   --feature-angle DEG  sharp-edge threshold (default 60): edges turning more get multiple layer directions (fans); smoother facet edges get smoothed
                        normals. 60 deg keeps the first cell's scaled Jacobian >= cos(30 deg) = 0.87 where an edge is smoothed
+  --shell-centroid N   centroidal smoothing sweeps of the shell quads (default 10, 0 = off): lowers the OpenFOAM skewness of every layer cell;
+                       vertices of sharp-edge fans are not moved
   --relax-first on|off local first-height relaxation (default on): where a layer cell cannot be valid at the requested first height (its base is
                        warped by more than its height, e.g. at feature corners of thin trailing edges) the first height of those columns is raised
   --layer-untangle on|off  certified untangling of the layer cells around invalid cells (experimental, default off; fold-free optimiser)
@@ -35,6 +37,8 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --graded-shell on|off graded conforming shell (experimental, default off): shell quads may change size 2:1 (surface T-join + face templates, `surfq`), so curvature sizing can refine leading edges and tips; off = one uniform shell level
   --pillow-init cp|cone start of the pillow tops (experimental, default cp = closest-point targets): cone = ray targets of a cone field that keeps every fibre inside the cone of its incident core-boundary quad normals (fixes folded pillow hexes at 2:1 steps of the graded core boundary)
   --untangler local|pillow pillow-layer untangler (experimental, default local = pattern search): pillow = certified fold-free solve on the pillow + one ring of core hexes; falls back to local if its certificate fails
+  --edge-refine F      feature refinement (experimental): surface size F * h_surf within the layer thickness of sharp edges (finer trailing-edge fans;
+                       use with --graded-shell on --pillow-init cone)
   --grade-z Z --grade-fac F  test hook: triangles with centroid z > Z get the surface size F * h_surf (default F 0.5); use with --graded-shell on
   --curv-c C           cells per radius of curvature, h = C R (default 0.25, ~25 cells per circle)
   --h-min H            smallest surface size (default h_surf / 8; the octree gets at most 3 extra levels)
@@ -76,6 +80,12 @@ struct Cli {
     untangler: hexcore::Untangler,
     grade_z: Option<f64>,
     grade_fac: f64,
+    edge_refine: Option<f64>,
+    fan_split: Option<f64>,
+    shell_centroid: usize,
+    fan_align: (bool, bool),
+    fan_bend: bool,
+    fan_refine: Option<f64>,
     curv_c: f64,
     h_min: Option<f64>,
     su2: bool,
@@ -87,7 +97,7 @@ struct Cli {
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -117,6 +127,12 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--pillow-init" => c.pillow_init = match val("cp|cone")?.as_str() { "cp" => hexcore::PillowInit::ClosestPoint, "cone" => hexcore::PillowInit::Cone, o => return Err(format!("--pillow-init: cp|cone, got '{o}'")) },
             "--untangler" => c.untangler = match val("local|pillow")?.as_str() { "local" => hexcore::Untangler::Local, "pillow" => hexcore::Untangler::Pillow, o => return Err(format!("--untangler: local|pillow, got '{o}'")) },
             "--grade-z" => c.grade_z = Some(val("Z")?.parse::<f64>().map_err(|e| format!("--grade-z: {e}"))?),
+            "--edge-refine" => c.edge_refine = Some(num(val("F")?, a)?),
+            "--shell-centroid" => c.shell_centroid = val("N")?.parse::<usize>().map_err(|e| format!("--shell-centroid: {e}"))?,
+            "--fan-align" => c.fan_align = match val("s|phi|both|off")?.as_str() { "s" => (true, false), "phi" => (false, true), "both" => (true, true), "off" => (false, false), o => return Err(format!("--fan-align: s|phi|both|off, got '{o}'")) },
+            "--fan-bend" => c.fan_bend = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--fan-bend: on|off, got '{o}'")) },
+            "--fan-refine" => c.fan_refine = { let v = val("DEG|off")?; if v == "off" { None } else { Some(num(v, a)?) } },
+            "--fan-split" => c.fan_split = { let v = val("DEG|off")?; if v == "off" { None } else { Some(num(v, a)?) } },
             "--grade-fac" => c.grade_fac = num(val("F")?, a)?,
             "--curv-c" => c.curv_c = num(val("C")?, a)?,
             "--h-min" => c.h_min = Some(num(val("H")?, a)?),
@@ -307,7 +323,7 @@ fn run(c: &Cli) -> Result<(), String> {
         h_surf,
         grade: 0.25,
         delta,
-        opt: Options { fillet: c.fillet, graded_shell: c.graded, pillow_init: c.pillow_init, untangler: c.untangler, ..Options::default() },
+        opt: Options { fillet: c.fillet, graded_shell: c.graded, pillow_init: c.pillow_init, untangler: c.untangler, shell_centroid: c.shell_centroid, ..Options::default() },
         nlayers: n,
         dy0: dy0_req.unwrap_or(-1.0),
         growth: c.growth,
@@ -319,6 +335,11 @@ fn run(c: &Cli) -> Result<(), String> {
         curvature: c.curvature,
         grade_z: c.grade_z,
         grade_fac: c.grade_fac,
+        edge_refine: c.edge_refine,
+        fan_split: c.fan_split,
+        fan_align: c.fan_align,
+        fan_bend: c.fan_bend,
+        fan_refine: c.fan_refine,
         curv: CurvOptions { c: c.curv_c, h_min: c.h_min.unwrap_or(0.0), ..CurvOptions::default() },
         write_foam: c.foam,
         write_su2: c.su2,

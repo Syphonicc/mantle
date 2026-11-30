@@ -62,3 +62,7 @@ pub mod foldfree;
 pub mod wallnormal;
 pub mod layerfix;
 pub mod conefield;
+pub mod fansplit;
+pub mod fanalign;
+pub mod fanrefine;
+pub mod overlay;

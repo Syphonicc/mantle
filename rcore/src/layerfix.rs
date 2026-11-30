@@ -438,14 +438,20 @@ pub struct RelaxStats {
     pub rounds: usize,
     /// invalid cells with a column whose interior nodes are shared (not movable here)
     pub bad_fixed_cols: usize,
+    /// column lowerings accepted by the de-lift pass
+    pub delifted: usize,
+    /// layer cells failing OpenFOAM's validity tests before / after; the relaxation is undone unless it lowers this number
+    pub foam_bad_before: usize,
+    pub foam_bad_after: usize,
+    pub kept: bool,
     pub seconds: f64,
 }
 
 impl RelaxStats {
     pub fn json(&self) -> String {
         format!(
-            "{{\"bad_before\": {}, \"bad_after\": {}, \"lifted_columns\": {}, \"max_factor\": {}, \"rounds\": {}, \"bad_fixed_cols\": {}, \"seconds\": {:.3}}}",
-            self.bad_before, self.bad_after, self.lifted_columns, self.max_factor, self.rounds, self.bad_fixed_cols, self.seconds
+            "{{\"bad_before\": {}, \"bad_after\": {}, \"lifted_columns\": {}, \"max_factor\": {}, \"rounds\": {}, \"bad_fixed_cols\": {}, \"delifted\": {}, \"foam_bad_before\": {}, \"foam_bad_after\": {}, \"kept\": {}, \"seconds\": {:.3}}}",
+            self.bad_before, self.bad_after, self.lifted_columns, self.max_factor, self.rounds, self.bad_fixed_cols, self.delifted, self.foam_bad_before, self.foam_bad_after, self.kept, self.seconds
         )
     }
 }
@@ -464,6 +470,8 @@ pub fn relax_first_height(hc: &HexCore, lm: &mut LayerMesh, step: f64, max_facto
     if lm.nodes.len() != nv * (n + 1) || n < 2 {
         return st;
     }
+    let first_layer = lm.mesh.cells.len() - lm.cell_layer.len();
+    st.foam_bad_before = foam_invalid(&lm.mesh, first_layer).iter().filter(|&&b| b).count();
     let dy0 = lm.stats.dy0;
     let growth = lm.stats.growth;
     let nodes = lm.nodes.clone();
@@ -655,6 +663,85 @@ pub fn relax_first_height(hc: &HexCore, lm: &mut LayerMesh, step: f64, max_facto
                 }
             }
         }
+        let pts = &lm.mesh.points;
+        ok = crate::tree::par_map(&all, |&c| valid(pts, c));
+    }
+    // De-lift: the rounds lift every column of every invalid cell, including columns whose cells never become valid and neighbours lifted only
+    // for smoothness, so the kept state raises the first cell over far more wall than the invalid cells need. Every lifted column is lowered
+    // again, straight to the requested height if that keeps all of its cells valid, else by factors of `step`. Only columns whose cells are all
+    // valid are lowered (lowering a column of an invalid cell makes that cell, and its SU2 sub-elements, more distorted). Largest lifts first;
+    // repeated until nothing changes.
+    {
+        let mut order: Vec<usize> = (0..nv).filter(|&i| own_col[i] && mult[i] > 1.0).collect();
+        order.sort_by(|&a, &b| mult[b].partial_cmp(&mult[a]).unwrap().then(a.cmp(&b)));
+        for _pass in 0..3 {
+            let mut lowered = 0usize;
+            for &i in &order {
+                if mult[i] <= 1.0 {
+                    continue;
+                }
+                let cur = mult[i];
+                let before: Vec<bool> = col_cells[i].iter().map(|&c| ok[c as usize]).collect();
+                // a column with an invalid cell keeps its lift: lowering it would make that cell (SU2: its sub-elements) more distorted
+                if before.iter().any(|&b| !b) {
+                    continue;
+                }
+                let saved: Vec<V3> = (1..n).map(|k| lm.mesh.points[node(i, k) as usize]).collect();
+                // candidates: the requested height, then cur / step, cur / step^2, ... (largest reduction first)
+                let mut cands = vec![1.0f64];
+                let mut m = cur / step;
+                while m > 1.0 + 1e-12 {
+                    cands.push(m);
+                    m /= step;
+                }
+                cands.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let mut done = false;
+                for &m in &cands {
+                    if m >= cur {
+                        break;
+                    }
+                    let p = if m > 1.0 { place(i, m) } else { orig[i][1..n].to_vec() };
+                    for k in 1..n {
+                        lm.mesh.points[node(i, k) as usize] = p[k - 1];
+                    }
+                    let after: Vec<bool> = col_cells[i].iter().map(|&c| valid(&lm.mesh.points, c as usize)).collect();
+                    if before.iter().zip(&after).all(|(&b, &a)| a || !b) {
+                        for (j, &c) in col_cells[i].iter().enumerate() {
+                            ok[c as usize] = after[j];
+                        }
+                        mult[i] = m;
+                        lowered += 1;
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    for k in 1..n {
+                        lm.mesh.points[node(i, k) as usize] = saved[k - 1];
+                    }
+                }
+            }
+            st.delifted += lowered;
+            if lowered == 0 {
+                break;
+            }
+        }
+    }
+    // The relaxation exists to make cells valid for the solvers: keep it only when it lowers the number of cells failing OpenFOAM's tests
+    // (its own certificate also flags cells OpenFOAM and SU2 accept, and lifting those can break neighbours); otherwise restore the requested
+    // first height everywhere.
+    st.foam_bad_after = foam_invalid(&lm.mesh, first_layer).iter().filter(|&&b| b).count();
+    st.kept = st.foam_bad_after < st.foam_bad_before;
+    if !st.kept {
+        for i in 0..nv {
+            if own_col[i] && mult[i] > 1.0 {
+                for k in 1..n {
+                    lm.mesh.points[node(i, k) as usize] = orig[i][k];
+                }
+                mult[i] = 1.0;
+            }
+        }
+        st.foam_bad_after = st.foam_bad_before;
         let pts = &lm.mesh.points;
         ok = crate::tree::par_map(&all, |&c| valid(pts, c));
     }
