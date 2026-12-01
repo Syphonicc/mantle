@@ -208,6 +208,8 @@ pub struct LayerStats {
     pub edge_node_count: usize,
     pub edge_violations: usize,
     pub edge_bad_patterns: usize,
+    /// edge columns moved to a quad neighbour's node on another curve (cross-curve pass of `edge_nodes`)
+    pub edge_cross_moves: usize,
     /// columns whose foot is the streamline end (continuous foot map)
     pub cont_cols: usize,
     /// terminated column pairs and the level they are zipped from
@@ -259,8 +261,8 @@ impl LayerStats {
         let fin = |x: f64| if x.is_finite() { x } else { f64::NAN };
         let (sj_min_hex, sj_min_prism, sj_min_pyramid) = (fin(self.sj_min_hex), fin(self.sj_min_prism), fin(self.sj_min_pyramid));
         format!(
-            "{{\"layers\": {}, \"dy0\": {:e}, \"growth\": {}, \"snap\": {}, \"repair_sj\": {}, \"repair_rounds\": {}, \"repair_merges\": {}, \"columns\": {}, \"layer_cells\": {{\"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"poly\": {}}}, \"wall_faces\": {}, \"wall_tris\": {}, \"wall_nodes\": {}, \"merged_wall_nodes\": {}, \"shell_quads\": {}, \"degenerate_quads\": {}, \"layer_sj_min\": {:e}, \"layer_sj_min_by_type\": {{\"hex\": {:e}, \"prism\": {:e}, \"pyramid\": {:e}}}, \"n_layer_sj_below_0p1\": {}, \"n_layer_sj_below_0p2\": {}, \"n_layer_nonpositive\": {}, \"nonpositive_poly\": {}, \"first_cell_height\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"max_rel_dev_from_dy0\": {:e}}}, \"columns_clamped\": {}, \"growth_used\": [{:.6}, {:.6}], \"column_height\": [{:e}, {:e}], \"stack_err_max\": {:e}, \"column_crossings\": {}, \"orient_mismatch\": {}, \"layer_nonmanifold\": {}, \"columns_mode\": \"{}\", \"n_cols\": {}, \"n_fallback_cols\": {}, \"n_curved_cols\": {}, \"n_straight_merged_cols\": {}, \"path_ratio_max\": {:.4}, \"first_dist\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"merged_min\": {:e}, \"merged_max\": {:e}, \"n_off_10pct\": {}, \"n_off_10pct_merged\": {}}}, \"laplace\": {}, \"smooth_moves\": {}, \"bad_cells\": [{}], \"n_bad_pyr\": {}, \"pass0_nonpositive\": {}, \"prepolish_nonpositive\": {}, \"features\": {}, \"feat_corner_cols\": {}, \"feat_curve_cols\": {}, \"edge_cols\": {}, \"edge_nodes\": {}, \"edge_violations\": {}, \"edge_bad_patterns\": {}, \"cont_cols\": {}, \"zip_pairs\": {}, \"zip_levels\": {:?}, \"t_layers\": {:.3}}}",
-            self.layers, self.dy0, self.growth, self.snap, self.repair_sj, self.repair_rounds, self.repair_merges, self.columns, self.hex, self.prism, self.pyramid, self.poly, self.wall_faces, self.wall_tris, self.wall_nodes, self.merged_wall_nodes, self.shell_quads, self.degenerate_quads, self.sj_min, sj_min_hex, sj_min_prism, sj_min_pyramid, self.n_below_0p1, self.n_below_0p2, self.n_nonpositive, self.nonpositive_poly, self.first_min, self.first_median, self.first_max, self.first_rel_dev_max, self.columns_clamped, self.growth_min, self.growth_max, self.height_min, self.height_max, self.stack_err_max, self.column_crossings, self.orient_mismatch, self.nonmanifold, if self.harmonic { "harmonic" } else { "nearest" }, self.columns, self.n_fallback_cols, self.n_curved_cols, self.n_straight_merged_cols, self.path_ratio_max, fin(self.first_dist_min), fin(self.first_dist_median), fin(self.first_dist_max), fin(self.first_dist_merged_min), fin(self.first_dist_merged_max), self.first_dist_off10, self.first_dist_off10_merged, self.laplace.as_ref().map_or("null".to_string(), |h| h.json()), self.smooth_moves, self.bad_cells.iter().map(|(w, k, sj)| format!("[{:.4}, {:.4}, {:.4}, {}, {:.3}]", w[0], w[1], w[2], k, sj)).collect::<Vec<_>>().join(", "), self.n_bad_pyr, self.pass0_nonpos, self.prepolish_nonpos, self.feat.json(), self.feat_corner_cols, self.feat_curve_cols, self.edge_cols, self.edge_node_count, self.edge_violations, self.edge_bad_patterns, self.cont_cols, self.zip_pairs, self.zip_levels, self.t_layers
+            "{{\"layers\": {}, \"dy0\": {:e}, \"growth\": {}, \"snap\": {}, \"repair_sj\": {}, \"repair_rounds\": {}, \"repair_merges\": {}, \"columns\": {}, \"layer_cells\": {{\"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"poly\": {}}}, \"wall_faces\": {}, \"wall_tris\": {}, \"wall_nodes\": {}, \"merged_wall_nodes\": {}, \"shell_quads\": {}, \"degenerate_quads\": {}, \"layer_sj_min\": {:e}, \"layer_sj_min_by_type\": {{\"hex\": {:e}, \"prism\": {:e}, \"pyramid\": {:e}}}, \"n_layer_sj_below_0p1\": {}, \"n_layer_sj_below_0p2\": {}, \"n_layer_nonpositive\": {}, \"nonpositive_poly\": {}, \"first_cell_height\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"max_rel_dev_from_dy0\": {:e}}}, \"columns_clamped\": {}, \"growth_used\": [{:.6}, {:.6}], \"column_height\": [{:e}, {:e}], \"stack_err_max\": {:e}, \"column_crossings\": {}, \"orient_mismatch\": {}, \"layer_nonmanifold\": {}, \"columns_mode\": \"{}\", \"n_cols\": {}, \"n_fallback_cols\": {}, \"n_curved_cols\": {}, \"n_straight_merged_cols\": {}, \"path_ratio_max\": {:.4}, \"first_dist\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"merged_min\": {:e}, \"merged_max\": {:e}, \"n_off_10pct\": {}, \"n_off_10pct_merged\": {}}}, \"laplace\": {}, \"smooth_moves\": {}, \"bad_cells\": [{}], \"n_bad_pyr\": {}, \"pass0_nonpositive\": {}, \"prepolish_nonpositive\": {}, \"features\": {}, \"feat_corner_cols\": {}, \"feat_curve_cols\": {}, \"edge_cols\": {}, \"edge_nodes\": {}, \"edge_violations\": {}, \"edge_bad_patterns\": {}, \"edge_cross_moves\": {}, \"cont_cols\": {}, \"zip_pairs\": {}, \"zip_levels\": {:?}, \"t_layers\": {:.3}}}",
+            self.layers, self.dy0, self.growth, self.snap, self.repair_sj, self.repair_rounds, self.repair_merges, self.columns, self.hex, self.prism, self.pyramid, self.poly, self.wall_faces, self.wall_tris, self.wall_nodes, self.merged_wall_nodes, self.shell_quads, self.degenerate_quads, self.sj_min, sj_min_hex, sj_min_prism, sj_min_pyramid, self.n_below_0p1, self.n_below_0p2, self.n_nonpositive, self.nonpositive_poly, self.first_min, self.first_median, self.first_max, self.first_rel_dev_max, self.columns_clamped, self.growth_min, self.growth_max, self.height_min, self.height_max, self.stack_err_max, self.column_crossings, self.orient_mismatch, self.nonmanifold, if self.harmonic { "harmonic" } else { "nearest" }, self.columns, self.n_fallback_cols, self.n_curved_cols, self.n_straight_merged_cols, self.path_ratio_max, fin(self.first_dist_min), fin(self.first_dist_median), fin(self.first_dist_max), fin(self.first_dist_merged_min), fin(self.first_dist_merged_max), self.first_dist_off10, self.first_dist_off10_merged, self.laplace.as_ref().map_or("null".to_string(), |h| h.json()), self.smooth_moves, self.bad_cells.iter().map(|(w, k, sj)| format!("[{:.4}, {:.4}, {:.4}, {}, {:.3}]", w[0], w[1], w[2], k, sj)).collect::<Vec<_>>().join(", "), self.n_bad_pyr, self.pass0_nonpos, self.prepolish_nonpos, self.feat.json(), self.feat_corner_cols, self.feat_curve_cols, self.edge_cols, self.edge_node_count, self.edge_violations, self.edge_bad_patterns, self.edge_cross_moves, self.cont_cols, self.zip_pairs, self.zip_levels, self.t_layers
         )
         .replace("NaN", "null")
     }
@@ -1308,12 +1310,43 @@ struct EdgeNodes {
     violations: usize,
     /// quads of four edge columns whose nodes do not form a wedge (see `edge_nodes`)
     bad_patterns: usize,
+    /// columns moved to the node of a quad neighbour on another curve / across a corner (cross-curve pass)
+    cross_moves: usize,
 }
 
 impl EdgeNodes {
     fn none(nv: usize) -> EdgeNodes {
-        EdgeNodes { id: vec![NONE; nv], n_nodes: 0, violations: 0, bad_patterns: 0 }
+        EdgeNodes { id: vec![NONE; nv], n_nodes: 0, violations: 0, bad_patterns: 0, cross_moves: 0 }
     }
+}
+
+/// Cross-curve pass of `edge_nodes` on unless `MANTLE_NO_XCURVE` is set (A/B switch for validation).
+fn ov_enabled() -> bool {
+    std::env::var_os("MANTLE_NO_XCURVE").is_none()
+}
+
+/// Near-wall cost of a shell quad in `edge_nodes` (homothetic spokes at 5 % / 12 % of the column, scaled Jacobian below 0.3), with edge
+/// columns at their node (`ov` overrides the (curve, node) of a column) and the others at their own foot.
+#[allow(clippy::too_many_arguments)]
+fn quad_cost_ov(v: &[usize; 4], idx: &[Option<usize>], ov: &[Option<(usize, usize)>], hits: &[Option<(usize, f64)>], nodes: &[Vec<(f64, V3, bool)>], cols: &[Col], sh: &crate::hexcore::ShellQuads) -> f64 {
+    let node = |i: usize| -> V3 {
+        if let Some((c, k)) = ov[i] {
+            return nodes[c][k].1;
+        }
+        match (hits[i], idx[i]) {
+            (Some((c, _)), Some(k)) => nodes[c][k].1,
+            _ => cols[i].w,
+        }
+    };
+    let n: [V3; 4] = std::array::from_fn(|t| node(v[t]));
+    // slabs of the homothetic column at 5-12 % (near wall, weight 1) and 30-60 % / 60-100 % (upper layers)
+    let slab = |a: f64, b: f64| -> f64 {
+        let ta: [V3; 4] = std::array::from_fn(|t| [0, 1, 2].map(|d| n[t][d] + a * (sh.pts[v[t]][d] - n[t][d])));
+        let tb: [V3; 4] = std::array::from_fn(|t| [0, 1, 2].map(|d| n[t][d] + b * (sh.pts[v[t]][d] - n[t][d])));
+        let sj = crate::hexcore::hex_sj_min(&[ta[0], ta[1], ta[2], ta[3], tb[0], tb[1], tb[2], tb[3]]);
+        if sj.is_nan() { 1.0 } else { (0.3 - sj).max(0.0) }
+    };
+    slab(0.05, 0.12) + slab(0.3, 0.6) + slab(0.6, 1.0)
 }
 
 /// Structured fans on sharp convex edges. The feet of the shell vertices around a convex edge lie on the edge itself, at positions along it that
@@ -1327,7 +1360,7 @@ impl EdgeNodes {
 ///   * where two shell-adjacent columns still end up on non-consecutive nodes (a locally larger shell edge), the nodes between them are
 ///     dropped (the spacing coarsens there) until every layer cell touches at most two consecutive edge nodes.
 /// The columns of one node form a proper fan. Columns whose foot is not on a curve are untouched. `skip` columns are left alone.
-fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features, dy0: f64, size: f64, skip: &[bool]) -> EdgeNodes {
+fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features, dy0: f64, size: f64, skip: &[bool], bvh: &Bvh) -> EdgeNodes {
     let nv = sh.pts.len();
     let mut en = EdgeNodes::none(nv);
     if feat.curves.is_empty() {
@@ -1607,6 +1640,7 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
     // at one corner, a a a b, has a flat corner at the wall). Binning by arc length cuts unaligned rows of the shell in staircases that violate this,
     // so each column may move to a neighbouring node (equal or consecutive to all its edge neighbours) where that makes the near-wall cells
     // (homothetic spokes at 5 % / 12 % of the stack, scaled Jacobian) better; sweeps until nothing moves.
+    let mut ov: Vec<Option<(usize, usize)>> = vec![None; nv];
     {
         let mut qinc: Map<usize, Vec<[usize; 4]>> = Map::default();
         for q in &sh.quads {
@@ -1670,12 +1704,107 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
                 break;
             }
         }
-        en.bad_patterns = qinc.values().flatten().collect::<std::collections::BTreeSet<_>>().iter().filter(|v| quad_cost(v, &idx, (usize::MAX, 0)) > 0.0).count();
+        // Cross-curve pass. The sweep above moves a column only along its own curve, so a quad that straddles a feature corner (columns on two
+        // curves meeting there, e.g. a trailing edge and a wing-tip ridge) can keep three distinct collinear nodes and a folded wall face; and a
+        // column whose foot lies on a narrow face strip right next to a fan (much closer to the curve than its column is long) gives a sliver
+        // wall face between two fans. Here any column of a bad quad may take the node of an edge column it shares a quad with (the quad edge
+        // collapses: a prism instead of a folded hex), when that lowers the cost of all its quads (whole-column slabs, not only near the wall) and
+        // keeps it consecutive to its same-curve edge neighbours. Scope, narrow on purpose (moves elsewhere shift downstream repairs and made wing2
+        // worse): along its own curve only out of a quad with three distinct nodes; onto another curve or off the curves only within two shell
+        // edges of a feature corner, a column off the curves only when the node is within a quarter of its column length of its foot and its new
+        // spoke leaves the wall inside the fan's normal cone. Measured: ONERA M6 y+1 11 -> 0 inverted cells, wing2 unchanged (no moves).
+        if ov_enabled() {
+            let edge_of = |j: usize, ov: &[Option<(usize, usize)>]| -> Option<(usize, usize)> {
+                ov[j].or_else(|| match (orig_hits[j], idx[j]) {
+                    (Some((c, _)), Some(k)) => Some((c, k)),
+                    _ => None,
+                })
+            };
+            let mut qall: Map<usize, Vec<[usize; 4]>> = Map::default();
+            for v in qinc.values().flatten().collect::<std::collections::BTreeSet<_>>() {
+                for &i in v.iter() {
+                    qall.entry(i).or_default().push(*v);
+                }
+            }
+            let mut nball: Map<usize, Vec<usize>> = Map::default();
+            for &(a, b) in &edges {
+                nball.entry(a as usize).or_default().push(b as usize);
+                nball.entry(b as usize).or_default().push(a as usize);
+            }
+            let mut order2: Vec<usize> = qall.keys().cloned().collect();
+            order2.sort_unstable();
+            for _ in 0..10 {
+                let mut moved = 0;
+                for &i in &order2 {
+                    let mine = |v: &[usize; 4], o: &[Option<(usize, usize)>]| -> f64 { quad_cost_ov(v, &idx, o, &hits, &nodes, cols, sh) };
+                    let base: f64 = qall[&i].iter().map(|v| mine(v, &ov)).sum();
+                    if base <= 0.0 {
+                        continue;
+                    }
+                    let cur = edge_of(i, &ov);
+                    let near_corner = !feat.corners_near(cols[i].w, 2.0 * hmean).is_empty();
+                    let tri3 = qall[&i].iter().any(|v| v.iter().filter_map(|&j| edge_of(j, &ov)).collect::<std::collections::BTreeSet<_>>().len() >= 3);
+                    let reach = 0.25 * norm(sub(sh.pts[i], cols[i].w));
+                    let mut best = (base, cur);
+                    let mut cands: Vec<(usize, usize)> = qall[&i].iter().flatten().filter(|&&j| j != i).filter_map(|&j| edge_of(j, &ov)).collect();
+                    cands.sort_unstable();
+                    cands.dedup();
+                    for cand in cands {
+                        if Some(cand) == cur {
+                            continue;
+                        }
+                        // along its own curve a column only moves out of the degenerate pattern (a quad with three distinct nodes); other
+                        // same-curve moves are the business of the sweep above
+                        if cur.is_some_and(|c| c.0 == cand.0) && !tri3 {
+                            continue;
+                        }
+                        // moves onto another curve or off the curves only where fans meet: near a feature corner
+                        if !cur.is_some_and(|c| c.0 == cand.0) && !near_corner {
+                            continue;
+                        }
+                        if cur.is_none() {
+                            let p = nodes[cand.0][cand.1].1;
+                            if norm(sub(p, cols[i].w)) > reach {
+                                continue;
+                            }
+                            // the new spoke must leave the wall inside the fan's normal cone (as in the corner-fan growth of `feature_snap`)
+                            let chord = sub(sh.pts[i], p);
+                            let len = norm(chord);
+                            let s = 0.02 * len;
+                            let probe = [0, 1, 2].map(|d| p[d] + chord[d] / len.max(1e-300) * s);
+                            if bvh.closest(probe).0 < 0.9 * s {
+                                continue;
+                            }
+                        }
+                        // same-curve edge neighbours stay consecutive
+                        if nball.get(&i).is_some_and(|l| l.iter().any(|&j| edge_of(j, &ov).is_some_and(|cj| cj.0 == cand.0 && cj.1.abs_diff(cand.1) > 1))) {
+                            continue;
+                        }
+                        let keep = ov[i];
+                        ov[i] = Some(cand);
+                        let c: f64 = qall[&i].iter().map(|v| mine(v, &ov)).sum();
+                        ov[i] = keep;
+                        if c < best.0 - 1e-12 {
+                            best = (c, Some(cand));
+                        }
+                    }
+                    if best.1 != cur {
+                        ov[i] = best.1;
+                        moved += 1;
+                    }
+                }
+                if moved == 0 {
+                    break;
+                }
+            }
+            en.cross_moves = ov.iter().filter(|o| o.is_some()).count();
+        }
+        en.bad_patterns = qinc.values().flatten().collect::<std::collections::BTreeSet<_>>().iter().filter(|v| quad_cost_ov(v, &idx, &ov, &hits, &nodes, cols, sh) > 0.0).count();
     }
     // final nodes: pinned bins (curve ends, polyline breakpoints) stay, free bins sit at the mean arc position of their columns
     let mut sums: Map<(usize, usize), (f64, usize)> = Map::default();
     for i in 0..nv {
-        if let (Some((ci, s)), Some(k)) = (orig_hits[i], idx[i]) {
+        if let (Some((ci, s)), Some(k), None) = (orig_hits[i], idx[i], ov[i]) {
             let e = sums.entry((ci, k)).or_insert((0.0, 0));
             e.0 += s;
             e.1 += 1;
@@ -1691,8 +1820,20 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
         final_id.insert((ci, k), key(p, &mut npos));
     }
     for i in 0..nv {
-        let (Some((ci, _)), Some(k)) = (hits[i], idx[i]) else { continue };
-        let id = final_id[&(ci, k)];
+        let Some((ci, k)) = ov[i].or_else(|| match (hits[i], idx[i]) {
+            (Some((c, _)), Some(k)) => Some((c, k)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let id = match final_id.get(&(ci, k)) {
+            Some(&id) => id,
+            None => {
+                let id = key(nodes[ci][k].1, &mut npos);
+                final_id.insert((ci, k), id);
+                id
+            }
+        };
         en.id[i] = id;
         cols[i].w = npos[id as usize];
     }
@@ -1845,12 +1986,13 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
             size = size.max(hi[d] - lo[d]);
         }
     }
-    let en = if opt.edge_nodes && opt.cont == 0 { edge_nodes(sh, &mut cols, feat, opt.dy0, size, &snapped) } else { EdgeNodes::none(nv) };
+    let en = if opt.edge_nodes && opt.cont == 0 { edge_nodes(sh, &mut cols, feat, opt.dy0, size, &snapped, bvh) } else { EdgeNodes::none(nv) };
     let eid = &en.id;
     st.edge_cols = eid.iter().filter(|&&e| e != NONE).count();
     st.edge_node_count = en.n_nodes;
     st.edge_violations = en.violations;
     st.edge_bad_patterns = en.bad_patterns;
+    st.edge_cross_moves = en.cross_moves;
     let fixed: Vec<bool> = (0..nv).map(|i| snapped[i] || blended[i] || eid[i] != NONE).collect();
     st.feat_corner_cols = n_corner;
     st.feat_curve_cols = n_curve;
