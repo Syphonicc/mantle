@@ -285,6 +285,14 @@ pub struct ShellQuads {
     /// mesh point id of every shell vertex / mesh face id (patch `shell`) of every quad (filled by the assembly; for the layer step)
     pub mesh_pid: Vec<u32>,
     pub mesh_face: Vec<u32>,
+    /// polygonal shell faces of the edge-aligned bands (`edgeshell`, same orientation convention as `quads`), the core-mesh faces (patch
+    /// `shell`) that tile each one, and the mesh points hanging on their edges (key (a, b) with a < b, points ordered from a to b)
+    pub polys: Vec<Vec<u32>>,
+    pub poly_faces: Vec<Vec<u32>>,
+    pub hang: std::collections::HashMap<(u32, u32), Vec<u32>>,
+    /// wall node of the band vertices inside a fan cone (`edgeshell`): the edge point at the vertex's station, identical for all vertices
+    /// of one station, so the layer step builds exact fans (one wall node per station, straight spokes)
+    pub foot: std::collections::HashMap<u32, V3>,
 }
 
 pub struct HexCore {
@@ -1872,6 +1880,10 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
         quads: hexq.iter().map(|h| [h[3], h[2], h[1], h[0]]).collect(),
         mesh_pid: Vec::new(),
         mesh_face: Vec::new(),
+        polys: Vec::new(),
+        poly_faces: Vec::new(),
+        hang: Default::default(),
+        foot: Default::default(),
     };
     st.t_smooth = t_smo + t.elapsed().as_secs_f64();
 

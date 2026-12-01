@@ -735,3 +735,4 @@ mod tests {
         let _ = Features::detect(&[], &FeatureOptions::default());
     }
 }
+

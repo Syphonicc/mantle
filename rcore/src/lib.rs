@@ -66,3 +66,5 @@ pub mod fansplit;
 pub mod fanalign;
 pub mod fanrefine;
 pub mod overlay;
+pub mod edgeband;
+pub mod edgeshell;

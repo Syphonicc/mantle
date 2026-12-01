@@ -1,7 +1,5 @@
 # proto2d: shell-first hybrid mesher, 2D prototype
 
-See `../RESEARCH_volume_meshing_v1.md` sections 4, 10, 11.
-
 ```bash
 source /usr/lib/openfoam/openfoam2512/etc/bashrc
 python3 sfhm2d_v1.py --geom airfoil --out runs/sfhm_airfoil --plot            # geometries: airfoil square twoelement dirty

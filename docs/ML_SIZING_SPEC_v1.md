@@ -4,7 +4,7 @@
 
 You give the geometry, the flow conditions and a mesh spec (target y+, number of layers, growth ratio, domain extents, cell budget, quality limits). Auto-Mesh predicts *where* and *how* to resolve the flow, builds the mesh with a classical mesher, and checks that the spec was actually met.
 
-> Status: concept / early research. Nothing is implemented yet. Core volume-meshing algorithm study: see RESEARCH_volume_meshing_v1.md.
+> Status: concept / early research. Nothing is implemented yet.
 
 ---
 

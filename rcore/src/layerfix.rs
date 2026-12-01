@@ -117,6 +117,10 @@ pub fn untangle(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, wn: &WallNormals, r
     if lm.nodes.len() != nv * (n + 1) || n == 0 {
         return st;
     }
+    // quad-cell pass: not defined on the band polygons of `edgeshell` (MANTLE_E3)
+    if !sh.polys.is_empty() {
+        return st;
+    }
     let pts0: Vec<V3> = lm.mesh.points.clone();
     let pts = &pts0;
     let node = |i: usize, k: usize| lm.nodes[i * (n + 1) + k];
@@ -483,7 +487,15 @@ pub fn relax_first_height(hc: &HexCore, lm: &mut LayerMesh, step: f64, max_facto
             *use_cnt.entry(node(i, k)).or_insert(0) += 1;
         }
     }
-    let own_col: Vec<bool> = (0..nv).map(|i| (1..n).all(|k| use_cnt[&node(i, k)] == 1) && node(i, 1) != node(i, 0)).collect();
+    // band columns stay as built, except those shared with plain quads (band ends and band boundary): their quad cells need the relaxation
+    // too, and the final OpenFOAM count over the whole mesh keeps a lift only when it helps
+    let mut frozen = crate::layers::band_columns(sh);
+    for q in &sh.quads {
+        for &i in q {
+            frozen[i as usize] = false;
+        }
+    }
+    let own_col: Vec<bool> = (0..nv).map(|i| !frozen[i] && (1..n).all(|k| use_cnt[&node(i, k)] == 1) && node(i, 1) != node(i, 0)).collect();
     let orig: Vec<Vec<V3>> = (0..nv).map(|i| (0..=n).map(|k| lm.mesh.points[node(i, k) as usize]).collect()).collect();
     // cells per column
     let mut cells: Vec<LCell> = Vec::with_capacity(sh.quads.len() * n);

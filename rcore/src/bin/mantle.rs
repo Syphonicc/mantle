@@ -109,7 +109,7 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--yplus" => c.yplus = Some(num(val("Y")?, a)?),
             "--re" => c.re = Some(num(val("RE")?, a)?),
             "--dy0" => c.dy0 = Some(num(val("D")?, a)?),
-            "--layers" => c.layers = Some(val("N")?.parse().ok().filter(|n| (1..=60).contains(n)).ok_or("--layers: integer 1..60")?),
+            "--layers" => c.layers = Some(val("N")?.parse().ok().filter(|n| (0..=60).contains(n)).ok_or("--layers: integer 0..60 (0: core and pillow only)")?),
             "--growth" => c.growth = num(val("G")?, a).and_then(|g| if g >= 1.0 && g <= 1.5 { Ok(g) } else { Err("--growth: need 1.0..1.5".to_string()) })?,
             "--delta" => c.delta = Some(num(val("D")?, a)?),
             "--h-surf" => c.h_surf = Some(num(val("H")?, a)?),

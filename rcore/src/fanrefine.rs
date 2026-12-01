@@ -96,6 +96,10 @@ pub fn refine_fans(hc: &HexCore, lm: &mut LayerMesh, max_deg: f64) -> FanRefineS
     if n < 2 || lm.nodes.len() != nv * (n + 1) {
         return st;
     }
+    // quad-cell pass: not defined on the band polygons of `edgeshell` (MANTLE_E3)
+    if !sh.polys.is_empty() {
+        return st;
+    }
     let kt = n - 1;
     let nodes = lm.nodes.clone();
     let node = |i: usize, k: usize| nodes[i * (n + 1) + k];

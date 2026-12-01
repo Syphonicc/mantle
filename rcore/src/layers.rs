@@ -254,6 +254,11 @@ pub struct LayerStats {
     pub first_dist_off10_merged: usize,
     pub laplace: Option<HarmStats>,
     pub smooth_moves: usize,
+    /// edge-aligned band (`edgeshell`): polygon shell faces, their layer cells, cells of those with non-positive volume, columns with a station wall node
+    pub band_polys: usize,
+    pub band_cells: usize,
+    pub band_nonpos: usize,
+    pub station_cols: usize,
 }
 
 impl LayerStats {
@@ -265,6 +270,7 @@ impl LayerStats {
             self.layers, self.dy0, self.growth, self.snap, self.repair_sj, self.repair_rounds, self.repair_merges, self.columns, self.hex, self.prism, self.pyramid, self.poly, self.wall_faces, self.wall_tris, self.wall_nodes, self.merged_wall_nodes, self.shell_quads, self.degenerate_quads, self.sj_min, sj_min_hex, sj_min_prism, sj_min_pyramid, self.n_below_0p1, self.n_below_0p2, self.n_nonpositive, self.nonpositive_poly, self.first_min, self.first_median, self.first_max, self.first_rel_dev_max, self.columns_clamped, self.growth_min, self.growth_max, self.height_min, self.height_max, self.stack_err_max, self.column_crossings, self.orient_mismatch, self.nonmanifold, if self.harmonic { "harmonic" } else { "nearest" }, self.columns, self.n_fallback_cols, self.n_curved_cols, self.n_straight_merged_cols, self.path_ratio_max, fin(self.first_dist_min), fin(self.first_dist_median), fin(self.first_dist_max), fin(self.first_dist_merged_min), fin(self.first_dist_merged_max), self.first_dist_off10, self.first_dist_off10_merged, self.laplace.as_ref().map_or("null".to_string(), |h| h.json()), self.smooth_moves, self.bad_cells.iter().map(|(w, k, sj)| format!("[{:.4}, {:.4}, {:.4}, {}, {:.3}]", w[0], w[1], w[2], k, sj)).collect::<Vec<_>>().join(", "), self.n_bad_pyr, self.pass0_nonpos, self.prepolish_nonpos, self.feat.json(), self.feat_corner_cols, self.feat_curve_cols, self.edge_cols, self.edge_node_count, self.edge_violations, self.edge_bad_patterns, self.edge_cross_moves, self.cont_cols, self.zip_pairs, self.zip_levels, self.t_layers
         )
         .replace("NaN", "null")
+        .replacen('{', &format!("{{\"band\": {{\"polys\": {}, \"cells\": {}, \"nonpositive\": {}, \"station_cols\": {}}}, ", self.band_polys, self.band_cells, self.band_nonpos, self.station_cols), 1)
     }
 }
 
@@ -336,6 +342,8 @@ fn pyramid_sj(p: &[V3; 5]) -> f64 {
 struct FaceBuilder {
     faces: Vec<Face>,
     fmap: Map<[u32; 4], u32>,
+    /// faces with more than four vertices (band polygons, sides with hanging points)
+    big: Map<Vec<u32>, u32>,
     mismatch: usize,
     nonmanifold: usize,
 }
@@ -348,10 +356,9 @@ impl FaceBuilder {
         tmp.sort_unstable();
         if v.len() <= 4 {
             key[..v.len()].copy_from_slice(&tmp);
-        } else {
-            unreachable!()
         }
-        if let Some(&f) = self.fmap.get(&key) {
+        let found = if v.len() <= 4 { self.fmap.get(&key).copied() } else { self.big.get(&tmp).copied() };
+        if let Some(f) = found {
             let fc = &mut self.faces[f as usize];
             if fc.patch == INTERNAL && fc.neigh == NONE {
                 // orientation: the second cell must see the reversed cycle
@@ -370,7 +377,11 @@ impl FaceBuilder {
         }
         self.faces.push(Face { verts: v.to_vec(), owner: cell, neigh: NONE, patch });
         let f = self.faces.len() as u32 - 1;
-        self.fmap.insert(key, f);
+        if v.len() <= 4 {
+            self.fmap.insert(key, f);
+        } else {
+            self.big.insert(tmp, f);
+        }
         f
     }
 }
@@ -413,6 +424,45 @@ fn hex_faces(l: [u32; 4], u: [u32; 4]) -> Vec<(bool, Vec<u32>)> {
             (v.len() >= 3).then_some((fi == 0, v))
         })
         .collect()
+}
+
+/// Cyclic removal of consecutive duplicate nodes; `None` when fewer than three remain.
+fn dedup_loop(mut v: Vec<u32>) -> Option<Vec<u32>> {
+    let mut t = 0;
+    while t < v.len() && v.len() > 1 {
+        if v[t] == v[(t + 1) % v.len()] {
+            v.remove(t);
+        } else {
+            t += 1;
+        }
+    }
+    (v.len() >= 3).then_some(v)
+}
+
+/// Outward faces of the layer cell over a polygonal shell face (prism over a polygon, `hex_faces` for any number of corners): bottom
+/// (wall side, entry 0 when present, flagged `true`), top (`None` when the caller supplies it) and one side per polygon edge; `hang[t]` are the
+/// points on the top edge from corner `t + 1` back to corner `t` (hanging nodes of the band, top layer only).
+fn prism_faces(l: &[u32], u: &[u32], hang: &[Vec<u32>], with_top: bool) -> Vec<(bool, Vec<u32>)> {
+    let m = l.len();
+    let mut out = Vec::with_capacity(m + 2);
+    if let Some(b) = dedup_loop(l.iter().rev().copied().collect()) {
+        out.push((true, b));
+    }
+    if with_top {
+        if let Some(t) = dedup_loop(u.to_vec()) {
+            out.push((false, t));
+        }
+    }
+    for t in 0..m {
+        let j = (t + 1) % m;
+        let mut v = vec![l[t], l[j], u[j]];
+        v.extend_from_slice(&hang[t]);
+        v.push(u[t]);
+        if let Some(v) = dedup_loop(v) {
+            out.push((false, v));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1986,7 +2036,25 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
             size = size.max(hi[d] - lo[d]);
         }
     }
-    let en = if opt.edge_nodes && opt.cont == 0 { edge_nodes(sh, &mut cols, feat, opt.dy0, size, &snapped, bvh) } else { EdgeNodes::none(nv) };
+    // band columns with a station wall node (`ShellQuads::foot`) are not curve-node columns; they sit at their station before `edge_nodes`, whose
+    // quality sweeps then see the band-end quads as they will be built
+    for (&i, &f) in &sh.foot {
+        cols[i as usize] = Col { w: f, tri: bvh.closest(f).2 };
+    }
+    let skip_en: Vec<bool> = (0..nv).map(|i| snapped[i] || sh.foot.contains_key(&(i as u32))).collect();
+    let mut en = if opt.edge_nodes && opt.cont == 0 { edge_nodes(sh, &mut cols, feat, opt.dy0, size, &skip_en, bvh) } else { EdgeNodes::none(nv) };
+    // station wall nodes: one node id per distinct station point (ids above the curve nodes), so the fan of a station is exactly its columns
+    {
+        let mut sid: Map<[u64; 3], u32> = Map::default();
+        let mut fl: Vec<(&u32, &V3)> = sh.foot.iter().collect();
+        fl.sort_by_key(|x| *x.0);
+        for (&i, &f) in fl {
+            let n_id = sid.len() as u32;
+            let id = *sid.entry(f.map(|x| x.to_bits())).or_insert(n_id);
+            en.id[i as usize] = (1 << 30) + id;
+        }
+        st.station_cols = sh.foot.len();
+    }
     let eid = &en.id;
     st.edge_cols = eid.iter().filter(|&&e| e != NONE).count();
     st.edge_node_count = en.n_nodes;
@@ -2021,11 +2089,13 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
         p[hi as usize] = lo;
         rid[lo as usize] = e;
     }
+    // all shell face loops: quads, then the band polygons
+    let loops: Vec<Vec<u32>> = sh.quads.iter().map(|q| q.to_vec()).chain(sh.polys.iter().cloned()).collect();
     {
         let mut seen: Map<(u32, u32), ()> = Map::default();
-        for q in &sh.quads {
-            for t in 0..4 {
-                let (a, b) = (q[t], q[(t + 1) % 4]);
+        for q in &loops {
+            for t in 0..q.len() {
+                let (a, b) = (q[t], q[(t + 1) % q.len()]);
                 if seen.insert((a.min(b), a.max(b)), ()).is_some() {
                     continue;
                 }
@@ -2384,9 +2454,9 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     // column crossing check over unique shell edges
     {
         let mut seen: Map<(u32, u32), ()> = Map::default();
-        for q in &sh.quads {
-            for t in 0..4 {
-                let (a, b) = (q[t], q[(t + 1) % 4]);
+        for q in &loops {
+            for t in 0..q.len() {
+                let (a, b) = (q[t], q[(t + 1) % q.len()]);
                 let key = (a.min(b), a.max(b));
                 if seen.insert(key, ()).is_some() || wid[a as usize] == wid[b as usize] {
                     continue;
@@ -2404,7 +2474,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
 
     // cells
     let nc0 = base.cells.len() as u32;
-    let mut fb = FaceBuilder { faces: base.faces.clone(), fmap: Map::default(), mismatch: 0, nonmanifold: 0 };
+    let mut fb = FaceBuilder { faces: base.faces.clone(), fmap: Map::default(), big: Map::default(), mismatch: 0, nonmanifold: 0 };
     let mut cells: Vec<Cell> = base.cells.clone();
     let mut native: Map<u32, (u8, [u32; 8])> = Map::default();
     let mut kinds: Vec<Kind> = Vec::with_capacity(nq * n);
@@ -2521,6 +2591,106 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
             cells.push(Cell { faces: fl, hex, h: (norm(h) / n as f64).max(1e-300), cut: false, n_orig: 1 });
         }
     }
+    // layer cells over the band polygons: prisms over polygons; the top layer cell is closed by the polygon's pieces (pillow tops) and its side faces
+    // carry the hanging points of the shell edge
+    let mut band_cells: Vec<usize> = Vec::new();
+    for (pi, pv) in sh.polys.iter().enumerate() {
+        let m = pv.len();
+        let pvu: Vec<usize> = pv.iter().map(|&v| v as usize).collect();
+        let hang_top: Vec<Vec<u32>> = (0..m)
+            .map(|t| {
+                let (a, b) = (pv[t], pv[(t + 1) % m]);
+                // points from corner t + 1 back to corner t
+                sh.hang.get(&(a.min(b), a.max(b))).map_or(Vec::new(), |h| if a < b { h.iter().rev().copied().collect() } else { h.clone() })
+            })
+            .collect();
+        let none: Vec<Vec<u32>> = vec![Vec::new(); m];
+        let plain_top = sh.poly_faces[pi].len() == 1 && hang_top.iter().all(|h| h.is_empty());
+        for k in 0..n {
+            let l: Vec<u32> = pvu.iter().map(|&i| node(i, k)).collect();
+            let u: Vec<u32> = pvu.iter().map(|&i| node(i, k + 1)).collect();
+            let ci = cells.len() as u32;
+            let last = k == n - 1;
+            let mut fl: Vec<u32> = Vec::with_capacity(m + 2);
+            for (bottom, v) in prism_faces(&l, &u, if last { &hang_top } else { &none }, !last) {
+                let patch = if bottom && k == 0 { WALL } else { INTERNAL };
+                if patch == WALL {
+                    st.wall_tris += (v.len() == 3) as usize;
+                    st.wall_faces += 1;
+                }
+                fl.push(fb.add(&v, ci, patch));
+            }
+            if last {
+                for &f in &sh.poly_faces[pi] {
+                    let fc = &mut fb.faces[f as usize];
+                    fc.patch = INTERNAL;
+                    fc.neigh = ci;
+                    fl.push(f);
+                }
+            }
+            let mut hex = None;
+            if m == 4 && (!last || plain_top) {
+                let (l4, u4) = ([l[0], l[1], l[2], l[3]], [u[0], u[1], u[2], u[3]]);
+                match classify(l4, u4) {
+                    Kind::Hex => {
+                        let ids = [l4[0], l4[1], l4[2], l4[3], u4[0], u4[1], u4[2], u4[3]];
+                        let sj = hex_sj_min(&ids.map(|i| pts[i as usize]));
+                        sjh = sjh.min(sj);
+                        hex = Some(ids);
+                        st.hex += 1;
+                    }
+                    Kind::Prism(g) => {
+                        sjp = sjp.min(prism_sj(&g.map(|i| pts[i as usize])));
+                        native.insert(ci, (13, [g[0], g[2], g[1], g[3], g[5], g[4], 0, 0]));
+                        st.prism += 1;
+                    }
+                    Kind::Pyramid(pp) => {
+                        sjy = sjy.min(pyramid_sj(&pp.map(|i| pts[i as usize])));
+                        native.insert(ci, (14, [pp[0], pp[1], pp[2], pp[3], pp[4], 0, 0, 0]));
+                        st.pyramid += 1;
+                    }
+                    Kind::Poly => st.poly += 1,
+                }
+            } else {
+                st.poly += 1;
+            }
+            // validity (OpenFOAM's face pyramids, as for the quad cells); invalid cells feed the wall-node repair like the quad cells, except that two
+            // station nodes are never merged (that would break the fans)
+            let of: Vec<Vec<u32>> = fl.iter().map(|&f| {
+                let fc = &fb.faces[f as usize];
+                if fc.owner == ci { fc.verts.clone() } else { fc.verts.iter().rev().copied().collect() }
+            }).collect();
+            let score = foam_score_faces(&pts, &of);
+            if score < PYR_MIN {
+                st.n_bad_pyr += 1;
+                if score <= -1.0 {
+                    st.band_nonpos += 1;
+                    st.n_nonpositive += 1;
+                    sjm = sjm.min(-1.0);
+                }
+                bad_cols.extend(pvu.iter().filter(|&&i| curved[i]).map(|&i| i as u32));
+                if opt.repair_sj > 0.0 {
+                    let b0 = bad_pairs.len();
+                    repair_pick(k, &pvu, &wid, &cols, sh, forced, &snapped, &mut bad_pairs);
+                    let mut t = b0;
+                    while t < bad_pairs.len() {
+                        let (a, c) = bad_pairs[t];
+                        if sh.foot.contains_key(&a) && sh.foot.contains_key(&c) {
+                            bad_pairs.swap_remove(t);
+                        } else {
+                            t += 1;
+                        }
+                    }
+                }
+            }
+            cell_layer.push((k + 1) as u8);
+            band_cells.push(ci as usize);
+            let h = sub(sh.pts[pvu[0]], cols[pvu[0]].w);
+            cells.push(Cell { faces: fl, hex, h: (norm(h) / n as f64).max(1e-300), cut: false, n_orig: 1 });
+        }
+    }
+    st.band_polys = sh.polys.len();
+    st.band_cells = band_cells.len();
     st.sj_min_prism = sjp;
     st.sj_min_pyramid = sjy;
     st.orient_mismatch = fb.mismatch;
@@ -2550,6 +2720,61 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
         }
     }
     st.sj_min = sjm;
+    if polish && std::env::var_os("MANTLE_DBG_E4").is_some() {
+        let (fg, cg) = mesh.foam_geom();
+        let mut bad = vec![false; mesh.cells.len()];
+        for (f, fc) in mesh.faces.iter().enumerate() {
+            let (sf, cf) = fg[f];
+            let d = |c: usize| (0..3).map(|k| (cf[k] - cg[c].0[k]) * sf[k]).sum::<f64>();
+            if fc.owner >= nc0 && d(fc.owner as usize) <= 0.0 {
+                bad[fc.owner as usize] = true;
+            }
+            if fc.neigh != NONE && fc.neigh >= nc0 && d(fc.neigh as usize) >= 0.0 {
+                bad[fc.neigh as usize] = true;
+            }
+        }
+        // non-orthogonality of the pillow-top pieces (pillow cell below, top layer cell above)
+        let (mut cnt, mut tot) = (0usize, 0usize);
+        for pf in &sh.poly_faces {
+            for &f in pf {
+                let fc = &mesh.faces[f as usize];
+                if fc.neigh == NONE {
+                    continue;
+                }
+                let (sf, cf) = fg[f as usize];
+                let (co, cn) = (cg[fc.owner as usize].0, cg[fc.neigh as usize].0);
+                let dv = sub(cn, co);
+                let sl = norm(sf).max(1e-300);
+                let cosang = dot(sf, dv) / (sl * norm(dv).max(1e-300));
+                tot += 1;
+                if cosang < 70f64.to_radians().cos() {
+                    cnt += 1;
+                    if cnt <= 12 {
+                        let nrm = sf.map(|x| x / sl);
+                        let ho = dot(sub(cf, co), nrm);
+                        let hn = dot(sub(cn, cf), nrm);
+                        let lat = norm(sub(dv, nrm.map(|x| x * dot(dv, nrm))));
+                        eprintln!("e4 piece nonortho {:.1} at ({:.4},{:.4},{:.4}) area {:.2e} pillow_h {:.2e} layer_h {:.2e} lateral {:.2e} pillow_faces {}", cosang.acos().to_degrees(), cf[0], cf[1], cf[2], sl, ho, hn, lat, mesh.cells[fc.owner as usize].faces.len());
+                    }
+                }
+            }
+        }
+        eprintln!("e4 pieces {tot} nonortho>70 {cnt}");
+        for c in (nc0 as usize..mesh.cells.len()).filter(|&c| bad[c]) {
+            let li = c - nc0 as usize;
+            let (what, verts): (String, Vec<u32>) = if li < nq * n { (format!("quad {}", li / n), sh.quads[li / n].to_vec()) } else { let pi = (li - nq * n) / n; (format!("poly {pi}"), sh.polys[pi].clone()) };
+            let cc = cg[c].0;
+            let desc: Vec<String> = verts.iter().map(|&v| format!("{}{}:{}", if sh.foot.contains_key(&v) { "S" } else if eid[v as usize] != NONE { "E" } else { "-" }, v, wid[v as usize])).collect();
+            eprintln!("e4 foam-bad {what} k {} centre ({:.4},{:.4},{:.4}) cols {}", li % n, cc[0], cc[1], cc[2], desc.join(" "));
+            if li % n == 0 {
+                for &v in &verts {
+                    let (p, w, p1) = (sh.pts[v as usize], mesh.points[node(v as usize, 0) as usize], mesh.points[node(v as usize, 1) as usize]);
+                    let f = |x: V3| format!("({:.5},{:.5},{:.5})", x[0], x[1], x[2]);
+                    eprintln!("e4   col {v} curved {} shell {} wall {} n1 {}", curved[v as usize], f(p), f(w), f(p1));
+                }
+            }
+        }
+    }
     // total stack thickness check: sum of the column node spacings equals |v - w|
     {
         let mut e = 0.0f64;
@@ -2573,6 +2798,66 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     bad_cols.sort_unstable();
     bad_cols.dedup();
     (LayerMesh { mesh, stats: st, nodes, cell_layer }, bad_pairs, bad_cols)
+}
+
+/// `foam_pyramid_score` of a cell given by its outward faces (any polyhedron: the layer cells over band polygons).
+pub(crate) fn foam_score_faces(pts: &[V3], faces: &[Vec<u32>]) -> f64 {
+    let mut fg: Vec<(V3, V3, V3)> = Vec::with_capacity(faces.len());
+    for f in faces {
+        let m = f.len();
+        let mut c0 = [0.0; 3];
+        for &i in f {
+            for d in 0..3 {
+                c0[d] += pts[i as usize][d] / m as f64;
+            }
+        }
+        let mut sn = [0.0; 3];
+        let tris: Vec<(V3, V3)> = (0..m)
+            .map(|i| {
+                let (a, b) = (pts[f[i] as usize], pts[f[(i + 1) % m] as usize]);
+                (cross(sub(b, a), sub(c0, a)), [0, 1, 2].map(|d| a[d] + b[d] + c0[d]))
+            })
+            .collect();
+        for t in &tris {
+            for d in 0..3 {
+                sn[d] += t.0[d];
+            }
+        }
+        let l = norm(sn).max(1e-300);
+        let mut cen = [c0; 2];
+        for (mode, c) in cen.iter_mut().enumerate() {
+            let (mut sa, mut sac) = (0.0, [0.0; 3]);
+            for (t, tc) in &tris {
+                let a = if mode == 0 { dot(*t, sn) / l } else { norm(*t) };
+                sa += a;
+                for d in 0..3 {
+                    sac[d] += a * tc[d];
+                }
+            }
+            if sa > 1e-300 {
+                *c = sac.map(|x| x / 3.0 / sa);
+            }
+        }
+        fg.push((sn.map(|x| 0.5 * x), cen[0], cen[1]));
+    }
+    let nf = fg.len() as f64;
+    let est = [0, 1, 2].map(|d| fg.iter().map(|f| f.1[d]).sum::<f64>() / nf);
+    let (mut cc, mut v3) = ([0.0; 3], 0.0);
+    for (a, c, _) in &fg {
+        let pv = dot(*a, sub(*c, est));
+        v3 += pv;
+        for d in 0..3 {
+            cc[d] += pv * (0.75 * c[d] + 0.25 * est[d]);
+        }
+    }
+    let cc = if v3.abs() < 1e-300 { est } else { cc.map(|x| x / v3) };
+    let (mut vol, mut mn) = (0.0, f64::INFINITY);
+    for (a, _, c) in &fg {
+        let pv = dot(*a, sub(*c, cc)) / 3.0;
+        vol += pv;
+        mn = mn.min(pv);
+    }
+    if vol <= 0.0 { -1.0 } else { 6.0 * mn / vol }
 }
 
 /// Smallest accepted `foam_pyramid_score` of a layer cell.
@@ -2705,6 +2990,17 @@ struct SharedPts(*mut V3, usize);
 unsafe impl Send for SharedPts {}
 unsafe impl Sync for SharedPts {}
 
+/// Columns of the band polygons (`edgeshell`). The node passes that only look at quad cells (smoothing, untangling, `layerfix`) leave them alone.
+pub(crate) fn band_columns(sh: &crate::hexcore::ShellQuads) -> Vec<bool> {
+    let mut f = vec![false; sh.pts.len()];
+    for p in &sh.polys {
+        for &v in p {
+            f[v as usize] = true;
+        }
+    }
+    f
+}
+
 /// Greedy colouring of columns: two columns of one colour never share a shell quad, so the nodes one column reads (the columns of its quads) are
 /// never written by another column of its colour.
 fn color_columns(cols: &[usize], vq: &[Vec<u32>], sh: &crate::hexcore::ShellQuads, nv: usize) -> Vec<Vec<usize>> {
@@ -2814,7 +3110,8 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
             }
         }
     }
-    let cols: Vec<usize> = (0..nv).filter(|&v| active[v]).collect();
+    let frozen = band_columns(sh);
+    let cols: Vec<usize> = (0..nv).filter(|&v| active[v] && !frozen[v]).collect();
     let colors = color_columns(&cols, &vq, sh, nv);
     let smooth_col = |pts: &mut [V3], i: usize| -> usize {
         let mut moved = 0;
@@ -3019,7 +3316,8 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
                 }
             }
         }
-        let cols: Vec<usize> = (0..nv).filter(|&i| act[i]).collect();
+        let frozen = band_columns(sh);
+        let cols: Vec<usize> = (0..nv).filter(|&i| act[i] && !frozen[i]).collect();
         let colors = color_columns(&cols, vq, sh, nv);
         let moved = par_colors(&colors, pts, &untangle_col);
         moves += moved;
@@ -3034,7 +3332,7 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
 /// < 0.8 shell edge) merged, else its most collapsed one (each pair once). A bad cell that cannot be helped that way (or sits above
 /// layer 0, i.e. columns twisted between levels) gets all four wall nodes merged: the stack of that quad becomes a pyramid frustum whose
 /// cross-sections are homothetic copies of the shell quad, which is valid whenever the quad is (the apex is the projected foot centroid).
-fn repair_pick(k: usize, qv: &[usize; 4], wid: &[u32], cols: &[Col], sh: &crate::hexcore::ShellQuads, forced: &[(u32, u32)], snapped: &[bool], pairs: &mut Vec<(u32, u32)>) {
+fn repair_pick(k: usize, qv: &[usize], wid: &[u32], cols: &[Col], sh: &crate::hexcore::ShellQuads, forced: &[(u32, u32)], snapped: &[bool], pairs: &mut Vec<(u32, u32)>) {
     let before = pairs.len();
     // a quad that touches a feature fan joins the fan: all its columns are merged into the snapped column's wall node (the stack becomes a
     // frustum with its apex on the feature point, valid whenever the shell quad is)
@@ -3052,8 +3350,8 @@ fn repair_pick(k: usize, qv: &[usize; 4], wid: &[u32], cols: &[Col], sh: &crate:
         }
     }
     if k == 0 {
-        for t in 0..4 {
-            let (a, b) = (qv[t], qv[(t + 1) % 4]);
+        for t in 0..qv.len() {
+            let (a, b) = (qv[t], qv[(t + 1) % qv.len()]);
             if wid[a] == wid[b] {
                 continue;
             }
@@ -3075,17 +3373,17 @@ fn repair_pick(k: usize, qv: &[usize; 4], wid: &[u32], cols: &[Col], sh: &crate:
         // only for a local fan: feet spread over at most 1.2 shell edges (concave creases have feet much further apart; there the
         // apex would sit far below the quad and the pyramid frustum is not valid)
         let (mut spread, mut len) = (0.0f64, 0.0f64);
-        for i in 0..4 {
-            len = len.max(norm(sub(sh.pts[qv[i]], sh.pts[qv[(i + 1) % 4]])));
-            for j in i + 1..4 {
+        for i in 0..qv.len() {
+            len = len.max(norm(sub(sh.pts[qv[i]], sh.pts[qv[(i + 1) % qv.len()]])));
+            for j in i + 1..qv.len() {
                 spread = spread.max(norm(sub(cols[qv[i]].w, cols[qv[j]].w)));
             }
         }
         if spread > 1.2 * len {
             return;
         }
-        for t in 0..4 {
-            let (a, b) = (qv[t], qv[(t + 1) % 4]);
+        for t in 0..qv.len() {
+            let (a, b) = (qv[t], qv[(t + 1) % qv.len()]);
             let p = (a.min(b) as u32, a.max(b) as u32);
             if wid[a] != wid[b] && !forced.contains(&p) {
                 pairs.push(p);
@@ -3095,10 +3393,10 @@ fn repair_pick(k: usize, qv: &[usize; 4], wid: &[u32], cols: &[Col], sh: &crate:
 }
 
 /// Shell edge of the quad whose two columns have different wall nodes and the smallest foot distance relative to the shell edge length.
-fn best_pair(qv: &[usize; 4], wid: &[u32], cols: &[Col], sh: &crate::hexcore::ShellQuads) -> Option<(u32, u32)> {
+fn best_pair(qv: &[usize], wid: &[u32], cols: &[Col], sh: &crate::hexcore::ShellQuads) -> Option<(u32, u32)> {
     let mut best: Option<(f64, (u32, u32))> = None;
-    for t in 0..4 {
-        let (a, b) = (qv[t], qv[(t + 1) % 4]);
+    for t in 0..qv.len() {
+        let (a, b) = (qv[t], qv[(t + 1) % qv.len()]);
         if wid[a] == wid[b] {
             continue;
         }

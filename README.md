@@ -236,8 +236,7 @@ Test bodies: sphere, sphere ∪ torus (intersecting, i.e. a dirty soup), and a s
 | `rcore/` | Rust core, std only, no dependencies: `stl` (reader), `dexel` (tri-dexel sampling), `fwn` (fast winding numbers, 3rd order), `bvh` (closest point, segment hits), `octree` (size field, 2:1 balance, cut data), `shell` (filleted offset shell), `hexcore` (hex core + pillow + optimiser), `layers` (3D boundary layers), `features` (sharp edges, intersection curves, corners), `pipeline` (end-to-end), `cutmesh` (cut-cell variant), `foam` / `su2` writers. The `mantle` command line and benchmarks are in `src/bin/`. |
 | `examples/` | Example STL files and how to run them. |
 | `proto2d/` | 2D prototype (`sfhm2d_v1.py` … `v7`, each version kept), plus the comparison harnesses (snappy, Gmsh, SU2, OpenFOAM), Cp/Cf plotting, and 3D test harnesses. |
-| `RESEARCH_volume_meshing_v1.md`, `RESEARCH_literature_v2.md` | Literature review, method design and novelty check. |
-| `docs/` | The ML sizing specification, the figures and the scripts that render them. |
+| `docs/` | Design documents (edge-aligned shell, fold-free optimiser, graded shell, ML sizing), the 3D benchmark, the figures and the scripts that render them. |
 
 ## Contributing
 

@@ -203,6 +203,19 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         let fs = crate::fansplit::split_fans(&mut hc, tris, ang, md);
         eprintln!("fan_split {}", fs.json());
     }
+    if std::env::var_os("MANTLE_E2_REPORT").is_some() {
+        // edge-aligned shell stage E2 diagnostics: fan bands, charts and clipped band grids of the sharp convex edges (no change to the mesh)
+        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
+        let te = Instant::now();
+        let b = crate::edgeband::bands(&hc.shell, tris, ang, delta, &crate::edgeband::GridOptions::default());
+        eprintln!("edgeband {} \"seconds\": {:.3}", b.json(), te.elapsed().as_secs_f64());
+    }
+    if std::env::var_os("MANTLE_E3").is_some() {
+        // edge-aligned shell (stages E3/E4): band meshes applied to the hex core; the layer step builds prisms over the band polygons
+        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
+        let e3 = crate::edgeshell::apply(&mut hc, tris, ang, &crate::edgeshell::E3Options::default());
+        eprintln!("edgeshell {}", e3.json());
+    }
     let t_hexcore = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let lm = (nlayers > 0).then(|| {
