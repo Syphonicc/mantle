@@ -45,19 +45,29 @@ pub fn parse(b: &[u8]) -> Result<Vec<Tri>, String> {
     finish(v.chunks(3).map(|c| [c[0], c[1], c[2]]).collect())
 }
 
-fn finish(tris: Vec<Tri>) -> Result<Vec<Tri>, String> {
+fn finish(mut tris: Vec<Tri>) -> Result<Vec<Tri>, String> {
     if tris.is_empty() {
         return Err("no triangles found".into());
     }
     if tris.iter().flatten().flatten().any(|x| !x.is_finite()) {
         return Err("non-finite coordinate in STL".into());
     }
+    // -0.0 -> +0.0: vertices are welded by their exact bits downstream, and a mirrored half model (e.g. a full wing from a half wing) stores
+    // its symmetry-plane vertices as +0.0 on one side and -0.0 on the other, which would leave the seam open
+    tris.iter_mut().flatten().flatten().for_each(|x| *x += 0.0);
     Ok(tris)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_zero_is_welded() {
+        let txt = "solid a\nfacet normal 0 0 1\nouter loop\nvertex 0 -0.0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid a\n";
+        let t = parse(txt.as_bytes()).unwrap();
+        assert!(t[0].iter().flatten().all(|x| !x.is_sign_negative()));
+    }
 
     const V: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     const F: [[usize; 3]; 4] = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]];

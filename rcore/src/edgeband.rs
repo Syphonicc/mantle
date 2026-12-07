@@ -327,22 +327,26 @@ pub struct GridOptions {
     /// another convex curve (corners, thin regions such as a wing tip near its trailing edge, where the fans of two curves overlap) or to an end of
     /// their curve stay out of the band
     pub clear: f64,
+    /// clearance (in shell distances) from the ends of the band's own curve. 4 d helped ONERA M6 / NACA 4412 at y+1 and medium sizing (wrong
+    /// face pyramids 88 / 276 -> 9 / 91) but made other sizings and the box worse (6 Dec 2026), so it stays at `clear`.
+    pub clear_end: f64,
 }
 
 impl Default for GridOptions {
     fn default() -> Self {
-        GridOptions { sector_deg: None, clear: 2.0 }
+        GridOptions { sector_deg: None, clear: 2.0, clear_end: 2.0 }
     }
 }
 
 /// Distance from `p` to the nearest convex feature curve other than `ci`, or to an end of `ci` itself (an open curve ends where its edge fades
 /// or meets other features: the fan is not a regular cone there).
-fn dist_other_convex(feat: &Features, ci: usize, p: V3) -> f64 {
+/// Distance from `p` to the other convex curves and (divided by `end_scale`) to the ends of curve `ci`.
+fn dist_other_convex(feat: &Features, ci: usize, p: V3, end_scale: f64) -> f64 {
     let mut best = f64::INFINITY;
     let own = &feat.curves[ci];
     if own.ends.is_some() {
         for e in [own.pts[0], own.pts[own.pts.len() - 1]] {
-            best = best.min(norm(sub(p, e)));
+            best = best.min(norm(sub(p, e)) / end_scale);
         }
     }
     for (cj, c) in feat.curves.iter().enumerate() {
@@ -470,6 +474,11 @@ pub fn bands(sh: &ShellQuads, tris: &[Tri], angle_deg: f64, d: f64, go: &GridOpt
     bands_with(sh, tris, &feat, d, go)
 }
 
+/// Graded station spacing at band ends (default on; `MANTLE_E2_UNIFORM=1` for uniform stations, A/B).
+fn grade_ends() -> bool {
+    std::env::var_os("MANTLE_E2_UNIFORM").is_none()
+}
+
 pub fn bands_with(sh: &ShellQuads, tris: &[Tri], feat: &Features, d: f64, go: &GridOptions) -> Bands {
     let nv = sh.pts.len();
     let mut out = Bands { frames: Vec::new(), bands: Vec::new(), skipped: Vec::new() };
@@ -492,7 +501,7 @@ pub fn bands_with(sh: &ShellQuads, tris: &[Tri], feat: &Features, d: f64, go: &G
             continue;
         }
         let sp: Vec<u32> = (0..nv).filter(|&i| spoke_curve[i] == Some(ci)).map(|i| i as u32).collect();
-        let sp: Vec<u32> = if go.clear > 0.0 { crate::tree::par_map(&sp, |&i| (dist_other_convex(feat, ci, sh.wall[i as usize]) >= go.clear * d).then_some(i)).into_iter().flatten().collect() } else { sp };
+        let sp: Vec<u32> = if go.clear > 0.0 { crate::tree::par_map(&sp, |&i| (dist_other_convex(feat, ci, sh.wall[i as usize], go.clear_end / go.clear) >= go.clear * d).then_some(i)).into_iter().flatten().collect() } else { sp };
         if sp.is_empty() {
             out.skipped.push((ci, "no spokes"));
             continue;
@@ -649,8 +658,57 @@ fn band_of(sh: &ShellQuads, vq: &[Vec<usize>], fr: &Frame, spokes: &[u32], go: &
     // grid
     let (umin, umax) = poly.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, p| (m.0.min(p[0]), m.1.max(p[0])));
     let (vmin, vmax) = poly.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, p| (m.0.min(p[1]), m.1.max(p[1])));
-    let nu = (((umax - umin) / h).round() as usize).max(1);
-    let stations: Vec<f64> = (0..=nu).map(|i| umin + (umax - umin) * i as f64 / nu as f64).collect();
+    // Stations. Uniform at about h in the middle; graded towards both band ends, where the band meets the plain shell: its edge nodes follow
+    // the arc spacing of the unaligned shell edges (up to ~1.4 h), so the last stations start at that spacing (`s_out`, 90th percentile of the
+    // arc extent of the band's old shell edges that run mostly along the edge) and shrink by 0.8 per station to h. Uniform stations met the
+    // plain edge nodes with a jump in spacing, and the layer cells next to the band ends leaned or folded at y+1.
+    let s_out = {
+        let mut du: Vec<f64> = Vec::new();
+        for &qi in &quads {
+            let p = qpoly(qi);
+            for t in 0..p.len() {
+                let (a, b) = (p[t], p[(t + 1) % p.len()]);
+                let (x, y) = ((b[0] - a[0]).abs(), (b[1] - a[1]).abs());
+                if x > y {
+                    du.push(x);
+                }
+            }
+        }
+        du.sort_by(|a, b| a.total_cmp(b));
+        du.get((du.len() * 9) / 10).copied().unwrap_or(h).max(h)
+    };
+    let ramp = |len: f64| -> Vec<f64> {
+        // steps from the band end inwards, while they are still clearly above h
+        let mut st = Vec::new();
+        let mut g = s_out;
+        let mut tot = 0.0;
+        while g > 1.1 * h && tot + g < 0.3 * len {
+            st.push(g);
+            tot += g;
+            g *= 0.8;
+        }
+        st
+    };
+    let stations: Vec<f64> = {
+        let len = umax - umin;
+        let (ra, rb) = if grade_ends() { (ramp(len), ramp(len)) } else { (Vec::new(), Vec::new()) };
+        let mid = len - ra.iter().sum::<f64>() - rb.iter().sum::<f64>();
+        let nmid = ((mid / h).round() as usize).max(1);
+        let mut v = vec![umin];
+        for &g in &ra {
+            v.push(v[v.len() - 1] + g);
+        }
+        let u0 = v[v.len() - 1];
+        for i in 1..=nmid {
+            v.push(u0 + mid * i as f64 / nmid as f64);
+        }
+        for &g in rb.iter().rev() {
+            v.push(v[v.len() - 1] + g);
+        }
+        let n = v.len();
+        v[n - 1] = umax;
+        v
+    };
     let thetas: Vec<f64> = stations.iter().map(|&u| fr.theta(u)).collect();
     let (tmin, tmax) = thetas.iter().fold((f64::INFINITY, 0.0f64), |m, &t| (m.0.min(t), m.1.max(t)));
     stats.theta_min_deg = tmin.to_degrees();

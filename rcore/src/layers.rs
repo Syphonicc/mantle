@@ -1418,11 +1418,15 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
     }
     let tol = (1e-3 * dy0).max(1e-9 * size);
     let cums: Vec<Vec<f64>> = feat.curves.iter().map(|c| cum_len(&c.pts)).collect();
+    // band station columns (`ShellQuads::foot`, set as their wall point by the caller) are pinned to their station: the stations become fixed
+    // nodes of their curve, so the columns around a band end (band boundary and plain quads) are assigned on one discretisation with the band
+    let pinned = |i: usize| sh.foot.contains_key(&(i as u32));
     let mut hits: Vec<Option<(usize, f64)>> = par_map(&(0..nv).collect::<Vec<usize>>(), |&i| {
         if skip[i] {
             return None;
         }
-        let h = feat.nearest_curve(cols[i].w, tol)?;
+        let tl = if pinned(i) { (1e-2 * norm(sub(sh.pts[i], cols[i].w))).max(tol) } else { tol };
+        let h = feat.nearest_curve(cols[i].w, tl)?;
         let c = &feat.curves[h.curve];
         if c.kind != crate::features::Kind::Convex || c.pts.len() < 2 {
             return None;
@@ -1437,6 +1441,14 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
         for q in &sh.quads {
             for t in 0..4 {
                 let (a, b) = (q[t], q[(t + 1) % 4]);
+                if a != b && seen.insert((a.min(b), a.max(b)), ()).is_none() {
+                    edges.push((a.min(b), a.max(b)));
+                }
+            }
+        }
+        for p in &sh.polys {
+            for t in 0..p.len() {
+                let (a, b) = (p[t], p[(t + 1) % p.len()]);
                 if a != b && seen.insert((a.min(b), a.max(b)), ()).is_none() {
                     edges.push((a.min(b), a.max(b)));
                 }
@@ -1581,6 +1593,46 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
         }
         nl.push((total, end_pos(1, c.pts[m - 1]), true));
     }
+    // band stations: fixed nodes at the station points; free nodes inside the band's arc range or within half a spacing of a station go
+    let mut st_arc: Vec<f64> = vec![f64::NAN; nv];
+    let mut st_ci: Vec<usize> = vec![usize::MAX; nv];
+    {
+        let mut per: Vec<Vec<(f64, V3)>> = vec![Vec::new(); nc];
+        for i in 0..nv {
+            if let (true, Some((ci, sa))) = (pinned(i), hits[i]) {
+                if used[ci] {
+                    per[ci].push((sa, cols[i].w));
+                    st_arc[i] = sa;
+                    st_ci[i] = ci;
+                }
+            }
+        }
+        for ci in 0..nc {
+            let pl = &mut per[ci];
+            if pl.is_empty() {
+                continue;
+            }
+            pl.sort_by(|a, b| a.0.total_cmp(&b.0));
+            pl.dedup_by(|a, b| a.1 == b.1);
+            let (lo, hi) = (pl[0].0, pl[pl.len() - 1].0);
+            let half = 0.5 * stspace[ci];
+            nodes[ci].retain(|n| n.2 || ((n.0 < lo - half || n.0 > hi + half) && pl.iter().all(|s| (s.0 - n.0).abs() > half)));
+            for &(sa, p) in pl.iter() {
+                nodes[ci].push((sa, p, true));
+            }
+            nodes[ci].sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+    }
+    // pinned columns sit on their own station node
+    let pin_idx = |idx: &mut Vec<Option<usize>>, nodes: &Vec<Vec<(f64, V3, bool)>>| {
+        for i in 0..nv {
+            if !st_arc[i].is_nan() {
+                let nl = &nodes[st_ci[i]];
+                let k = (0..nl.len()).min_by(|&a, &b| (nl[a].0 - st_arc[i]).abs().total_cmp(&(nl[b].0 - st_arc[i]).abs()));
+                idx[i] = k;
+            }
+        }
+    };
     // assignment: nearest node along arc length (ties: lower); then drop the nodes between non-consecutive columns until none is left
     let assign = |hs: &Vec<Option<(usize, f64)>>, nodes: &Vec<Vec<(f64, V3, bool)>>| -> Vec<Option<usize>> {
         hs.iter()
@@ -1619,7 +1671,7 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
         let mut ord: Vec<(f64, usize)> = Vec::new();
         for (k, &(a, b)) in edges.iter().enumerate() {
             let (ia, ib) = (a as usize, b as usize);
-            if let (Some((ca, sa)), Some((cb, sb))) = (hits[ia], hits[ib]) {
+            if let (Some((ca, sa)), Some((cb, sb)), false) = (hits[ia], hits[ib], pinned(ia) || pinned(ib)) {
                 if ca == cb {
                     let dt = (sa - sb).abs();
                     if dt < 0.5 * stspace[ca] {
@@ -1662,6 +1714,7 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
         }
     }
     let mut idx = assign(&hits, &nodes);
+    pin_idx(&mut idx, &nodes);
     for _ in 0..40 {
         let mut drop: Vec<(usize, usize)> = Vec::new();
         for &(a, b) in &edges {
@@ -1684,6 +1737,7 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
             nodes[ci].remove(k);
         }
         idx = assign(&hits, &nodes);
+        pin_idx(&mut idx, &nodes);
     }
     // Fan validity. The columns of a quad that all sit on the edge collapse onto the edge; the cell is only valid when the node boundaries cross the
     // quad along its edges that run along the curve (a a b b), and the within-node edges are not parallel to the curve (a node boundary cutting a quad
@@ -1723,7 +1777,7 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
             let sj = crate::hexcore::hex_sj_min(&p);
             if sj.is_nan() { 1.0 } else { (0.3 - sj).max(0.0) }
         };
-        let mut order: Vec<usize> = qinc.keys().cloned().collect();
+        let mut order: Vec<usize> = qinc.keys().cloned().filter(|&i| !pinned(i)).collect();
         order.sort_unstable();
         for _ in 0..30 {
             let mut moved = 0;
@@ -1781,7 +1835,7 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
                 nball.entry(a as usize).or_default().push(b as usize);
                 nball.entry(b as usize).or_default().push(a as usize);
             }
-            let mut order2: Vec<usize> = qall.keys().cloned().collect();
+            let mut order2: Vec<usize> = qall.keys().cloned().filter(|&i| !pinned(i)).collect();
             order2.sort_unstable();
             for _ in 0..10 {
                 let mut moved = 0;
@@ -2041,7 +2095,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     for (&i, &f) in &sh.foot {
         cols[i as usize] = Col { w: f, tri: bvh.closest(f).2 };
     }
-    let skip_en: Vec<bool> = (0..nv).map(|i| snapped[i] || sh.foot.contains_key(&(i as u32))).collect();
+    let skip_en: Vec<bool> = (0..nv).map(|i| snapped[i]).collect();
     let mut en = if opt.edge_nodes && opt.cont == 0 { edge_nodes(sh, &mut cols, feat, opt.dy0, size, &skip_en, bvh) } else { EdgeNodes::none(nv) };
     // station wall nodes: one node id per distinct station point (ids above the curve nodes), so the fan of a station is exactly its columns
     {
@@ -2049,6 +2103,10 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
         let mut fl: Vec<(&u32, &V3)> = sh.foot.iter().collect();
         fl.sort_by_key(|x| *x.0);
         for (&i, &f) in fl {
+            if en.id[i as usize] != NONE {
+                continue;
+            }
+            cols[i as usize] = Col { w: f, tri: bvh.closest(f).2 };
             let n_id = sid.len() as u32;
             let id = *sid.entry(f.map(|x| x.to_bits())).or_insert(n_id);
             en.id[i as usize] = (1 << 30) + id;

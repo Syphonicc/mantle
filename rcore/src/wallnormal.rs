@@ -59,46 +59,15 @@ impl WallNormals {
     pub fn new(tris: &[Tri], crease_deg: f64) -> WallNormals {
         let fnrm: Vec<V3> = tris.iter().map(|t| unit(cross(sub(t[1], t[0]), sub(t[2], t[0])))).collect();
         let key = |p: V3| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
-        let mut at: HashMap<[u64; 3], Vec<(u32, f64)>> = HashMap::new();
         let mut ang = vec![[0.0f64; 3]; tris.len()];
         for (i, t) in tris.iter().enumerate() {
             for c in 0..3 {
                 let (e1, e2) = (sub(t[(c + 1) % 3], t[c]), sub(t[(c + 2) % 3], t[c]));
                 let (l1, l2) = (norm(e1), norm(e2));
-                let a = if l1 > 0.0 && l2 > 0.0 { (dot(e1, e2) / (l1 * l2)).clamp(-1.0, 1.0).acos() } else { 0.0 };
-                ang[i][c] = a;
-                at.entry(key(t[c])).or_default().push((i as u32, a));
+                ang[i][c] = if l1 > 0.0 && l2 > 0.0 { (dot(e1, e2) / (l1 * l2)).clamp(-1.0, 1.0).acos() } else { 0.0 };
             }
         }
         let cos_c = crease_deg.to_radians().cos();
-        let cn: Vec<[V3; 3]> = tris
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let ni = fnrm[i];
-                if norm(ni) == 0.0 {
-                    return [[0.0; 3]; 3];
-                }
-                std::array::from_fn(|c| {
-                    // deterministic: the incident list is in triangle order
-                    let mut s = [0.0; 3];
-                    for &(j, a) in &at[&key(t[c])] {
-                        let nj = fnrm[j as usize];
-                        if dot(ni, nj) >= cos_c {
-                            for d in 0..3 {
-                                s[d] += a * nj[d];
-                            }
-                        }
-                    }
-                    let u = unit(s);
-                    if norm(u) > 0.0 {
-                        u
-                    } else {
-                        ni
-                    }
-                })
-            })
-            .collect();
         let mut emap: HashMap<([u64; 3], [u64; 3]), Vec<u32>> = HashMap::new();
         for (i, t) in tris.iter().enumerate() {
             for c in 0..3 {
@@ -106,6 +75,59 @@ impl WallNormals {
                 emap.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(i as u32);
             }
         }
+        // smoothing wedges: the corners at a vertex are grouped across its non-sharp edges (two triangles, normals within the crease angle).
+        // Grouping by edges rather than by pairwise normal angle keeps the field continuous at a vertex where the normals turn by more than the
+        // crease angle over several shallow edges (e.g. the apex of a swept nose), which would otherwise leave a gap the feet cannot cross.
+        let mut uf: Vec<u32> = (0..3 * tris.len() as u32).collect();
+        fn find(p: &mut [u32], mut x: u32) -> u32 {
+            while p[x as usize] != x {
+                p[x as usize] = p[p[x as usize] as usize];
+                x = p[x as usize];
+            }
+            x
+        }
+        let corner = |i: u32, p: [u64; 3]| -> u32 { 3 * i + (0..3).find(|&c| key(tris[i as usize][c]) == p).unwrap_or(0) as u32 };
+        let mut ekeys: Vec<_> = emap.keys().copied().collect();
+        ekeys.sort_unstable();
+        for e in ekeys {
+            let inc = &emap[&e];
+            let (n0, n1) = (fnrm[inc[0] as usize], fnrm[inc[inc.len() - 1] as usize]);
+            if inc.len() != 2 || norm(n0) == 0.0 || norm(n1) == 0.0 || dot(n0, n1) < cos_c {
+                continue;
+            }
+            for p in [e.0, e.1] {
+                let (a, b) = (find(&mut uf, corner(inc[0], p)), find(&mut uf, corner(inc[1], p)));
+                if a != b {
+                    uf[a.max(b) as usize] = a.min(b);
+                }
+            }
+        }
+        let mut gsum = vec![[0.0f64; 3]; 3 * tris.len()];
+        for i in 0..tris.len() {
+            if norm(fnrm[i]) == 0.0 {
+                continue;
+            }
+            for c in 0..3 {
+                let r = find(&mut uf, (3 * i + c) as u32) as usize;
+                (0..3).for_each(|d| gsum[r][d] += ang[i][c] * fnrm[i][d]);
+            }
+        }
+        let cn: Vec<[V3; 3]> = (0..tris.len())
+            .map(|i| {
+                let ni = fnrm[i];
+                if norm(ni) == 0.0 {
+                    return [[0.0; 3]; 3];
+                }
+                std::array::from_fn(|c| {
+                    let u = unit(gsum[find(&mut uf, (3 * i + c) as u32) as usize]);
+                    if norm(u) > 0.0 && dot(u, ni) > 0.0 {
+                        u
+                    } else {
+                        ni
+                    }
+                })
+            })
+            .collect();
         let sharp: Vec<[bool; 3]> = tris
             .iter()
             .enumerate()
@@ -162,28 +184,38 @@ impl WallNormals {
         if !(d0 > 0.0) {
             return None;
         }
-        let (mut w, mut t) = (w0, t0);
         let tol = 1e-9 * d0;
-        for _ in 0..60 {
-            let n = self.normal(t, w);
-            let s = dot(sub(q, w), n);
-            if s <= 0.0 {
-                return None;
-            }
-            let r = [0, 1, 2].map(|d| q[d] - s * n[d]);
-            let (_, w1, t1) = bvh.closest(r);
-            let mv = norm(sub(w1, w));
-            (w, t) = (w1, t1);
-            if mv <= tol {
-                // residual: q - w must be parallel to N(w)
+        // fixed-point iteration w <- closest(q - s N(w)), relaxed by `alpha`. Where the normal turns fast relative to the height (small facets at
+        // a nose apex) the plain map (alpha 1) overshoots and oscillates; a damped retry converges to the same fixed point.
+        for alpha in [1.0, 0.5, 0.25] {
+            let (mut w, mut t) = (w0, t0);
+            for _ in 0..(60.0 / alpha) as usize {
                 let n = self.normal(t, w);
-                let e = sub(q, w);
-                let s = dot(e, n);
-                let perp = norm(sub(e, [0, 1, 2].map(|d| s * n[d])));
-                if s > 0.0 && perp <= 1e-6 * s && norm(sub(w, w0)) <= max_shift {
-                    return Some((w, t, s));
+                let s = dot(sub(q, w), n);
+                if s <= 0.0 {
+                    break;
                 }
-                return None;
+                let r = [0, 1, 2].map(|d| q[d] - s * n[d]);
+                let (_, w1, t1) = bvh.closest(r);
+                let (w1, t1) = if alpha < 1.0 {
+                    let (_, w2, t2) = bvh.closest([0, 1, 2].map(|d| w[d] + alpha * (w1[d] - w[d])));
+                    (w2, t2)
+                } else {
+                    (w1, t1)
+                };
+                let mv = norm(sub(w1, w));
+                (w, t) = (w1, t1);
+                if mv <= tol {
+                    // residual: q - w must be parallel to N(w)
+                    let n = self.normal(t, w);
+                    let e = sub(q, w);
+                    let s = dot(e, n);
+                    let perp = norm(sub(e, [0, 1, 2].map(|d| s * n[d])));
+                    if s > 0.0 && perp <= 1e-6 * s && norm(sub(w, w0)) <= max_shift {
+                        return Some((w, t, s));
+                    }
+                    break;
+                }
             }
         }
         None

@@ -148,5 +148,48 @@ trailing-edge cut where the fan's layer surfaces are arcs.
     3e-5 from the wrong-oriented faces there;
   * wing2 y+1 (27 layers, dy0 1.836e-5): negative cells 7 (base, rounded tip) -> 47, wrong pyramids 53 -> 276; severe non-ortho 3439 -> 3030.
   Bands stay opt-in until the band ends are fixed; at default sizing they are clean.
-* Next: band ends (end columns without the station offset; they break y+1), box 74 vs 60 (corners outside the bands).
+* **Band ends** (6 Dec 2026, open). Causes found:
+  * the band stations (about 0.7 h apart along the edge) and the plain shell's edge nodes (its shell edges are up to about 1.4 h long along the
+    edge) are two discretisations that meet at the band end. Whatever wall node the end columns get, the plain layer cells next to the band
+    end lean or fold at y+1. The band cells themselves are valid in every run;
+  * one band face can wrap around the edge at a band end (`split_fans` now splits faces spanning more than 1.5 sectors; 1-10 per mesh).
+  Done: `edge_nodes` takes the stations as fixed nodes, station columns are pinned, band polygon edges join the consecutive-node rule and the
+  band-end columns get no station foot (they are assigned like plain columns). Results (wrong face pyramids / negative cells, checkMesh):
+
+  | Case | Base | E5 | Now |
+  |---|---|---|---|
+  | M6 y+1 medium | 28 / 0 | 88 / 0 | 45 / 0 |
+  | M6 default, severely non-orth. faces | 1763 | 276 | 221 |
+  | box default, severely non-orth. faces | 60 | 74 | 271 (worse) |
+
+  Tried and dropped: end clearance 4 d (medium y+1 good, other sizings and box worse: M6 h 0.0125 y+1 86 negative cells vs 4 base); end
+  columns at their own edge point or the nearest station; filling node gaps next to the stations. The sizing sweep (M6 h 0.0125 / 0.025,
+  wing2 h 0.024 / 0.045, y+1) shows the band ends still worse than the base at every non-medium sizing.
+* **Graded band ends** (6 Dec 2026, E2, default; `MANTLE_E2_UNIFORM=1` for uniform stations): the station spacing starts at the plain
+  shell's arc spacing at each band end (90th percentile of the arc extent of the band's old shell edges) and shrinks by 0.8 per station to h.
+  Literature had nothing specific on ending a fan at a ridge end (commercial tools stop or taper layers in a buffer zone).
+  Wrong face pyramids / negative cells (checkMesh; `proto2d/band_check_v1.sh`):
+
+  | Case | Base | Uniform stations | Graded |
+  |---|---|---|---|
+  | M6 y+1 medium | 28 / 0 | 45 / 0 | **0 / 0** (severe non-orth. 20571 -> 883) |
+  | M6 y+1 h 0.0125 | 57 / 4 | 691 / 86 | 287 / 56 |
+  | M6 y+1 h 0.025 | 14 / 0 | 269 / 0 | 212 / 0 |
+  | wing2 y+1 medium | 53 / 7 | 260 / 45 | 124 / 15 |
+  | wing2 y+1 h 0.024 / 0.045 | 2 / 0, 6 / 0 | 58 / 0, 18 / 2 | 31 / 0, 20 / 0 |
+  | M6 / wing2 default, severe non-orth. | 1763 / 210 | 221 / 207 | 284 / 211 |
+  | box default, severe non-orth. | 60 | 271 | 276 |
+
+  The band cells are valid in every run; the failures are plain layer cells at band ends that land next to the special corner handling of
+  the plain mesh (wing-tip corners, the root kink of the full-span M6, wing2's rounded tip).
+* **Corner zones** (6 Dec 2026, tried). Measured positions on M6: the trailing edge is one curve from tip to tip (the root kink is inside the
+  band), and the band ends about 1 d from the tip corners at every sizing. Ending the band 4 d from the corners, with graded ends: M6 y+1
+  h 0.0125 287 / 56 -> 159 / 13 (base 57 / 4), medium 0 / 0 -> 51 / 0, wing2 124 / 15 -> 91 / 15. Better in some cases, worse in others, never
+  better than the base on the fine M6. The coarse M6 fails mostly elsewhere: along the band's side boundary on the upper surface at the root
+  kink, where frozen band columns meet smoothed plain columns. Freezing only the fan columns gave 212 -> 309 wrong pyramids there, so it was
+  reverted.
+* Conclusion so far: bands give a large non-orthogonality gain (M6 y+1 medium 20571 -> 883 severe faces, fully valid), but at y+1 they have
+  several separate failure modes (band ends near corners, side boundary at kinks), each sensitive to the sizing. Bands stay opt-in. A next
+  attempt should treat the band boundary as a whole (ends and sides): layer columns on the band boundary smoothed together with both sides,
+  and the band trimmed at kinks of the curve as well as at corners.
 * Still open: E3 builds its own `ShellField` (about 7 s on M6); band-boundary pieces down to 1e-8 h^2.

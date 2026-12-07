@@ -268,14 +268,16 @@ pub struct E3Stats {
     pub rebuild_split: usize,
     /// old pillow cells kept whole (piece imprint on their top) because one of their pieces failed as a cell of its own
     pub rebuild_fallback: usize,
+    /// band faces split because they spanned more than 1.5 fan sectors (band ends)
+    pub fan_splits: usize,
     pub seconds: f64,
 }
 impl E3Stats {
     pub fn json(&self) -> String {
         let sk: Vec<String> = self.skipped.iter().map(|(c, w)| format!("[{c}, \"{w}\"]")).collect();
         format!(
-            "{{\"bands\": {}, \"skipped\": [{}], \"faces\": {}, \"faces_quad\": {}, \"faces_poly\": {}, \"max_verts\": {}, \"face_area_min_h2\": {:.4}, \"snapped\": {}, \"merged\": {}, \"new_verts\": {}, \"identified\": {}, \"merged_verts\": {}, \"crossings\": {}, \"pieces\": {}, \"piece_area_min_h2\": {:.2e}, \"pieces_lt_0p01h2\": {}, \"area_err_max\": {:e}, \"moved_verts\": {}, \"pillow_polys\": {}, \"station_cols\": {}, \"end_cols\": {}, \"end_off_max_h\": {:.3}, \"end_off_gt25\": {}, \"split_sides\": {}, \"shell_removed\": {}, \"rebuilt\": {}, \"rebuild_open\": {}, \"rebuild_split\": {}, \"rebuild_fallback\": {}, \"seconds\": {:.3}}}",
-            self.bands, sk.join(", "), self.faces, self.faces_quad, self.faces_poly, self.max_verts, self.face_area_min, self.snapped, self.merged, self.new_verts, self.identified, self.merged_verts, self.crossings, self.pieces, self.piece_area_min, self.pieces_tiny, self.area_err_max, self.moved_verts, self.pillow_polys, self.station_cols, self.end_cols, self.end_off_max, self.end_off_gt25, self.split_sides, self.shell_removed, self.rebuilt, self.rebuild_open, self.rebuild_split, self.rebuild_fallback, self.seconds
+            "{{\"bands\": {}, \"skipped\": [{}], \"faces\": {}, \"faces_quad\": {}, \"faces_poly\": {}, \"max_verts\": {}, \"face_area_min_h2\": {:.4}, \"snapped\": {}, \"merged\": {}, \"new_verts\": {}, \"identified\": {}, \"merged_verts\": {}, \"crossings\": {}, \"pieces\": {}, \"piece_area_min_h2\": {:.2e}, \"pieces_lt_0p01h2\": {}, \"area_err_max\": {:e}, \"moved_verts\": {}, \"pillow_polys\": {}, \"station_cols\": {}, \"end_cols\": {}, \"end_off_max_h\": {:.3}, \"end_off_gt25\": {}, \"split_sides\": {}, \"shell_removed\": {}, \"rebuilt\": {}, \"rebuild_open\": {}, \"rebuild_split\": {}, \"rebuild_fallback\": {}, \"fan_splits\": {}, \"seconds\": {:.3}}}",
+            self.bands, sk.join(", "), self.faces, self.faces_quad, self.faces_poly, self.max_verts, self.face_area_min, self.snapped, self.merged, self.new_verts, self.identified, self.merged_verts, self.crossings, self.pieces, self.piece_area_min, self.pieces_tiny, self.area_err_max, self.moved_verts, self.pillow_polys, self.station_cols, self.end_cols, self.end_off_max, self.end_off_gt25, self.split_sides, self.shell_removed, self.rebuilt, self.rebuild_open, self.rebuild_split, self.rebuild_fallback, self.fan_splits, self.seconds
         )
     }
 }
@@ -1112,14 +1114,89 @@ fn compact_mesh(hc: &mut HexCore) {
     m.stats.poly_cells = m.cells.len() - m.stats.hex_cells;
 }
 
+/// Band faces that wrap around the edge. Where the band boundary crosses the fan cone (band ends), one new face can span many fan sectors
+/// (from face a to face b); all its columns then start from one or two edge points and its layer cells span the whole fan, which is invalid.
+/// Such faces are split along inside diagonals between existing corners (no new vertex, so nothing outside the band changes), choosing the
+/// diagonal that runs most nearly along the edge and halves the face's extent in the cone, until every face spans at most 1.5 sectors.
+/// Returns the number of splits.
+fn split_fans(nm: &mut NewMesh, fr: &Frame, m: usize, h: f64) -> usize {
+    let mut splits = 0;
+    let mut work: Vec<Vec<u32>> = std::mem::take(&mut nm.faces);
+    let mut done: Vec<Vec<u32>> = Vec::with_capacity(work.len());
+    let pts = &nm.pts;
+    // extent of a loop in the cone (v clipped to [0, d theta(u)]) and the sector width at its mean u
+    let ext = |lp: &[u32]| -> (f64, f64, f64) {
+        let um = lp.iter().map(|&v| pts[v as usize][0]).sum::<f64>() / lp.len() as f64;
+        let top = fr.d * fr.theta(um);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &v in lp {
+            let y = pts[v as usize][1].clamp(0.0, top);
+            lo = lo.min(y);
+            hi = hi.max(y);
+        }
+        (lo, hi, top / m.max(1) as f64)
+    };
+    while let Some(f) = work.pop() {
+        let n = f.len();
+        let (lo, hi, w) = ext(&f);
+        if n < 4 || hi - lo <= 1.5 * w {
+            done.push(f);
+            continue;
+        }
+        let poly: Vec<P2> = f.iter().map(|&v| pts[v as usize]).collect();
+        let target = 0.5 * (lo + hi);
+        let mut best: Option<(f64, usize, usize)> = None;
+        for i in 0..n {
+            for j in i + 2..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                let (a, b) = (poly[i], poly[j]);
+                let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+                if !inside(mid, &poly) {
+                    continue;
+                }
+                if (0..n).any(|k| {
+                    let k1 = (k + 1) % n;
+                    k != i && k1 != i && k != j && k1 != j && cross(a, b, poly[k], poly[k1], 1e-9).is_some()
+                }) {
+                    continue;
+                }
+                let pa: Vec<u32> = f[i..=j].to_vec();
+                let pb: Vec<u32> = f[j..].iter().chain(f[..=i].iter()).copied().collect();
+                let (aa, ab) = (loop_area(pts, &pa).abs(), loop_area(pts, &pb).abs());
+                if aa < 0.02 * h * h || ab < 0.02 * h * h {
+                    continue;
+                }
+                let (ea, eb) = (ext(&pa), ext(&pb));
+                if ea.1 - ea.0 >= hi - lo - 1e-12 * h || eb.1 - eb.0 >= hi - lo - 1e-12 * h {
+                    continue;
+                }
+                let vm = 0.5 * (a[1].clamp(lo, hi) + b[1].clamp(lo, hi));
+                let cost = (vm - target).abs() + (a[1] - b[1]).abs();
+                if best.is_none_or(|x| cost < x.0) {
+                    best = Some((cost, i, j));
+                }
+            }
+        }
+        match best {
+            Some((_, i, j)) => {
+                work.push(f[i..=j].to_vec());
+                work.push(f[j..].iter().chain(f[..=i].iter()).copied().collect());
+                splits += 1;
+            }
+            None => done.push(f),
+        }
+    }
+    nm.faces = done;
+    splits
+}
+
 pub fn apply(hc: &mut HexCore, tris: &[Tri], angle_deg: f64, opt: &E3Options) -> E3Stats {
     let t0 = Instant::now();
     let mut st = E3Stats { face_area_min: f64::INFINITY, piece_area_min: f64::INFINITY, ..Default::default() };
     let feat = Features::detect(tris, &FeatureOptions { angle_deg });
     let bs = edgeband::bands_with(&hc.shell, tris, &feat, hc.delta, &opt.grid);
-    for (c, w) in &bs.skipped {
-        st.skipped.push((*c, format!("E2: {w}")));
-    }
     // plans (no change to the mesh yet); bands must not share quads
     let mut used = vec![false; hc.shell.quads.len()];
     let mut plans: Vec<(&Band, &Frame, NewMesh, Arr)> = Vec::new();
@@ -1132,7 +1209,13 @@ pub fn apply(hc: &mut HexCore, tris: &[Tri], angle_deg: f64, opt: &E3Options) ->
             st.skipped.push((b.curve, "no frame".into()));
             continue;
         };
-        match band_mesh(b, opt).and_then(|nm| arrange(b, &hc.shell, &nm).map(|a| (nm, a))) {
+        let mut nsplit = 0;
+        let res = band_mesh(b, opt).map(|mut nm| {
+            nsplit = split_fans(&mut nm, fr, b.m, b.h);
+            nm
+        });
+        st.fan_splits += nsplit;
+        match res.and_then(|nm| arrange(b, &hc.shell, &nm).map(|a| (nm, a))) {
             Ok((nm, a)) => {
                 for &q in &b.quads {
                     used[q] = true;
@@ -1226,9 +1309,9 @@ pub fn apply(hc: &mut HexCore, tris: &[Tri], angle_deg: f64, opt: &E3Options) ->
                 AK::X => unreachable!(),
             }
         }
-        // band boundary vertices inside the cone (where the band ends across the edge) take the nearest station used by the new vertices:
-        // their curve-node foot from the layer step does not line up with the stations (folded wall faces), and their own edge point would
-        // make zero-area wall faces on the edge line
+        // band boundary vertices inside the cone (where the band ends across the edge): no station foot; the layer step's edge nodes, which
+        // take the stations as fixed nodes, assign them consistently with both the band and the plain shell. Recorded here: their arc offset
+        // from the nearest used station
         {
             let mut us: Vec<f64> = nm.pts.iter().skip(b.boundary.len()).filter(|&&uv| cone(uv).is_some()).map(|uv| uv[0]).collect();
             us.sort_by(|a, c| a.total_cmp(c));
@@ -1236,7 +1319,6 @@ pub fn apply(hc: &mut HexCore, tris: &[Tri], angle_deg: f64, opt: &E3Options) ->
             for &v in &b.boundary {
                 if let Some(&uv) = b.uv.get(&v).filter(|&&uv| cone(uv).is_some()) {
                     if let Some(&u) = us.iter().min_by(|a, c| (*a - uv[0]).abs().total_cmp(&(*c - uv[0]).abs())) {
-                        feet.insert(v, fr.edge_at(u));
                         let off = (u - uv[0]).abs() / h;
                         st.end_cols += 1;
                         st.end_off_max = st.end_off_max.max(off);
