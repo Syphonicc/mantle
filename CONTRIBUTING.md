@@ -16,6 +16,13 @@ cargo test --release      # must pass, and the build must have 0 warnings
 
 The Rust core has **no external dependencies** (std only); please keep it that way unless discussed in an issue first.
 
+## Branches
+
+- **`main`** is the stable branch. It only receives merges from `develop`, after the regression matrix and the wing suite show no
+  new invalid cells. Each such merge is tagged as a release.
+- **`develop`** is the integration branch. **Open every pull request against `develop`.**
+- Work on a short-lived feature branch (one topic, e.g. `fan-margin`), then open a pull request into `develop`.
+
 ## Conventions
 
 - Keep changes focused; one topic per pull request.
