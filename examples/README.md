@@ -41,3 +41,15 @@ consistently oriented (outward normals) surface; units are kept.
     source /usr/lib/openfoam/openfoam2512/etc/bashrc
     checkMesh -case CASE_DIR
     SU2_CFD your_config.cfg                  # MESH_FILENAME= CASE_DIR/mesh.su2, MARKER_HEATFLUX/ISOTHERMAL= ( wall ), MARKER_FAR= ( farfield )
+
+
+## Explicit domain placement and sizing
+
+```bash
+mantle examples/sphere.stl -o runs/placed --domain-origin -2,-2,-2 --domain-size 4 --level 6
+```
+
+`--domain-size` sets the exact octree cube side. If the level is automatic,
+it is chosen from the specified side and surface size. `--grade` controls
+bulk cell gradation, `--h-max` limits bulk cell size, and `--repair-sj`
+sets the layer repair threshold. Defaults reproduce the existing CLI.
