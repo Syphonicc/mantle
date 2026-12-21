@@ -65,11 +65,21 @@ pub struct MeshSpec {
     pub fan_bend: bool,
     /// wall-defined sub-spokes in sharp-edge fans with sectors wider than this many degrees (`fanrefine`); `None` = off
     pub fan_refine: Option<f64>,
+    /// `layerfix::untangle` rings
+    pub untangle_rings: usize,
+    /// `layerfix::relax_first_height` step, maximum and rounds
+    pub relax_step: f64,
+    pub relax_max: f64,
+    pub relax_rounds: usize,
+    /// merge invalid layer cells; `None` follows `relax_first`
+    pub merge: Option<bool>,
+    pub merge_cap: u32,
+    pub merge_passes: usize,
 }
 
 impl Default for MeshSpec {
     fn default() -> Self {
-        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None }
+        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, untangle_rings: 2, relax_step: 3.0, relax_max: 1000.0, relax_rounds: 8, merge: None, merge_cap: 6, merge_passes: 4 }
     }
 }
 
@@ -230,17 +240,17 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
             let bvh = crate::bvh::Bvh::new(tris);
             let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 25.0 };
             let wn = crate::wallnormal::WallNormals::new(tris, ang);
-            Some(crate::layerfix::untangle(&hc, l, &bvh, &wn, 2, 200_000))
+            Some(crate::layerfix::untangle(&hc, l, &bvh, &wn, spec.untangle_rings, 200_000))
         }
         _ => None,
     };
     let relax = match lm.as_mut() {
-        Some(l) if spec.relax_first => Some(crate::layerfix::relax_first_height(&hc, l, 3.0, 1000.0, 8)),
+        Some(l) if spec.relax_first => Some(crate::layerfix::relax_first_height(&hc, l, spec.relax_step, spec.relax_max, spec.relax_rounds)),
         _ => None,
     };
     // last: cells still invalid are merged with a neighbour (local layer termination); changes cell ids
     let merged = match lm.as_mut() {
-        Some(l) if spec.relax_first => Some(crate::layerfix::merge_invalid_layer_cells(l, 6, 4)),
+        Some(l) if spec.merge.unwrap_or(spec.relax_first) => Some(crate::layerfix::merge_invalid_layer_cells(l, spec.merge_cap, spec.merge_passes)),
         _ => None,
     };
     if let (Some(l), Some(md)) = (lm.as_mut(), spec.fan_refine) {
