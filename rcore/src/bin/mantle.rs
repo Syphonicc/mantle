@@ -1,5 +1,6 @@
 //! mantle: STL -> shell-first hybrid CFD mesh (OpenFOAM polyMesh + SU2). See `--help`.
 use rcore::dexel::Tri;
+use rcore::layers::Columns;
 use rcore::hexcore::{self, Options};
 use rcore::checks;
 use rcore::pipeline::{self, MeshSpec, Summary};
@@ -22,6 +23,7 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --h-surf H           surface cell size (default bbox length / preset divisor)
   --farfield F         domain side = F * bbox length, cube centred on the body (default 5)
   --level L            octree depth (default: smallest with side/2^L <= h_surf)
+  --x-NAME VALUE       experimental pipeline settings (see examples/README.md)
   --fillet F           shell fillet radius at concave creases, in units of delta (default 1.0; 0 = plain offset)
   --feature-angle DEG  sharp-edge threshold (default 60): edges turning more get multiple layer directions (fans); smoother facet edges get smoothed
                        normals. 60 deg keeps the first cell's scaled Jacobian >= cos(30 deg) = 0.87 where an edge is smoothed
@@ -94,10 +96,11 @@ struct Cli {
     json: bool,
     force: bool,
     report_only: bool,
+    study: Vec<(String, String)>,
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, study: Vec::new() };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -142,6 +145,12 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--json" => c.json = true,
             "--force" => c.force = true,
             "--report-only" => c.report_only = true,
+            s if s.starts_with("--x-") => {
+                let v = val("value")?;
+                // validate the name and value now; applied to the mesh spec once it exists
+                study(&mut MeshSpec::default(), &s[4..], &v)?;
+                c.study.push((s[4..].to_string(), v));
+            }
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
             s => {
                 if have_in {
@@ -316,7 +325,7 @@ fn run(c: &Cli) -> Result<(), String> {
     if !note.is_empty() && !c.quiet && !c.json {
         eprintln!("note: {note}");
     }
-    let spec = MeshSpec {
+    let mut spec = MeshSpec {
         origin: [ctr[0] - side / 2.0, ctr[1] - side / 2.0, ctr[2] - side / 2.0],
         size: side,
         lmax: level,
@@ -345,6 +354,9 @@ fn run(c: &Cli) -> Result<(), String> {
         write_su2: c.su2,
         ..MeshSpec::default()
     };
+    for (name, value) in &c.study {
+        study(&mut spec, name, value)?;
+    }
     let r = pipeline::run_with(&tris, &spec, &c.out, Some(&geom))?;
     let params = report::Params {
         input: input.replace('\\', "/"),
@@ -419,6 +431,50 @@ fn print_text(c: &Cli, r: &Summary, nt: usize, lo: [f64; 3], hi: [f64; 3], g: [f
     println!("output     {}", Path::new(&c.out).display());
 }
 
+/// `--x-NAME VALUE`: experimental pipeline settings. Unset = default behaviour.
+fn study(s: &mut MeshSpec, name: &str, value: &str) -> Result<(), String> {
+    let num = || value.parse::<f64>().ok().filter(|v| v.is_finite())
+        .ok_or_else(|| format!("--x-{name}: finite number"));
+    let integer = || value.parse::<usize>().map_err(|_| format!("--x-{name}: nonnegative integer"));
+    let on = || match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("--x-{name}: on|off")),
+    };
+    match name {
+        "snap" => s.snap = num()?,
+        "hg-k" => s.hg_k = num()?,
+        "features" => s.features = on()?,
+        "cont" => s.cont = value.parse::<u8>().map_err(|_| format!("--x-{name}: integer 0..255"))?,
+        "cont-rings" => s.cont_rings = integer()?,
+        "zip" => s.zip = on()?,
+        "smooth" => s.smooth = value.parse::<i64>().map_err(|_| format!("--x-{name}: integer"))?,
+        "extra-levels" => s.extra_levels = value.parse::<u8>().ok().filter(|&v| v <= 16).ok_or("--x-extra-levels: integer 0..16")?,
+        "columns" => s.columns = match value {
+            "nearest" => Columns::Nearest,
+            "harmonic" => Columns::Harmonic,
+            _ => return Err("--x-columns: nearest|harmonic".into()),
+        },
+        "gamma" => s.opt.gamma = num()?,
+        "theta-max" => s.opt.theta_max = num()?,
+        "core-move" => s.opt.core_move = num()?,
+        "opt-cap" => s.opt.opt_cap = num()?,
+        "opt-ring" => s.opt.opt_ring = on()?,
+        "opt-sweeps" => s.opt.opt_sweeps = integer()?,
+        "sj-remove" => s.opt.sj_remove = num()?,
+        "fillet-k" => s.opt.fillet_k = num()?,
+        "relax-step" => s.relax_step = num()?,
+        "relax-max" => s.relax_max = num()?,
+        "relax-rounds" => s.relax_rounds = integer()?,
+        "merge" => s.merge = Some(on()?),
+        "merge-cap" => s.merge_cap = value.parse::<u32>().map_err(|_| format!("--x-{name}: nonnegative integer"))?,
+        "merge-passes" => s.merge_passes = integer()?,
+        "untangle-rings" => s.untangle_rings = integer()?,
+        _ => return Err(format!("unknown study setting --x-{name}")),
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
@@ -432,6 +488,35 @@ fn main() {
         Err(e) => {
             eprintln!("mantle: {e}");
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod study_tests {
+    use super::*;
+
+    #[test]
+    fn study_options_change_only_requested_fields() {
+        let mut spec = MeshSpec::default();
+        study(&mut spec, "relax-step", "2").unwrap();
+        study(&mut spec, "merge", "off").unwrap();
+        study(&mut spec, "untangle-rings", "1").unwrap();
+        study(&mut spec, "columns", "nearest").unwrap();
+        study(&mut spec, "columns", "harmonic").unwrap();
+        assert_eq!(spec.relax_step, 2.0);
+        assert_eq!(spec.merge, Some(false));
+        assert_eq!(spec.untangle_rings, 1);
+        assert_eq!(spec.relax_max, MeshSpec::default().relax_max);
+        assert!(matches!(spec.columns, Columns::Harmonic));
+    }
+
+    #[test]
+    fn invalid_study_values_are_errors() {
+        let mut spec = MeshSpec::default();
+        for (name, value) in [("merge", "maybe"), ("snap", "NaN"), ("columns", "bad"),
+                              ("opt-sweeps", "-1"), ("extra-levels", "255"), ("unknown", "1")] {
+            assert!(study(&mut spec, name, value).is_err());
         }
     }
 }
