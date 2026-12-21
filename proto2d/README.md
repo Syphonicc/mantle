@@ -14,3 +14,12 @@ v2 (eikonal shell + safety net), v3 (y+-aware layers), v4 (ingest defeaturing, c
 python3 sfhm2d_v4.py --geom dirty --out runs/v4/sfhm_dirty --plot   # repairs are printed and stored in sfhm_info.json
 ```
 Outputs: `runs/<case>/constant/polyMesh`, `sfhm_info.json`, `mesh_*.png`, `log.checkMesh`.
+
+
+v8 adds optional rectangular domains. The extents must both be whole multiples
+of the square root size `--domain`, and the rectangle must enclose the body.
+
+```bash
+python3 sfhm2d_v8.py --geom airfoil --bounds -4 8 -4 4 --domain 4 --lmin 3 --lmax 9 --out runs/v8/rect
+python3 test_sfhm2d_v8_domain.py
+```
