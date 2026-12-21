@@ -53,3 +53,16 @@ mantle examples/sphere.stl -o runs/placed --domain-origin -2,-2,-2 --domain-size
 it is chosen from the specified side and surface size. `--grade` controls
 bulk cell gradation, `--h-max` limits bulk cell size, and `--repair-sj`
 sets the layer repair threshold. Defaults reproduce the existing CLI.
+
+
+## Experimental half-domain meshing
+
+Place the octree cube so that the open root is on the lower y face. Use
+`--root-plane Y` to hold shell and layer rim nodes on that plane, and
+`--root-tol T` to set the capture tolerance. `--box-max X,Y,Z` removes whole
+cells starting beyond the given upper corner (limits must be octree face planes).
+The root and newly exposed outer faces become part of the farfield patch; assign
+their solver boundary conditions separately if needed. The options require layers.
+Inspect `root-hold.json` for the node displacement and dropped-cell count.
+The step is experimental; core/layer quality statistics from before cropping
+may still describe the original larger mesh.

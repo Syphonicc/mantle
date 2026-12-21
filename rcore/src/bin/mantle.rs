@@ -24,6 +24,9 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --level L            octree depth (default: smallest with side/2^L <= h_surf)
   --domain-origin X,Y,Z --domain-size S  place the octree cube explicitly (default: centred on the body, side from --farfield)
   --grade G --h-max H --repair-sj R      bulk size gradation (default 0.25), largest cell (default none), layer repair threshold (default 0.05)
+  --root-plane Y       half domain: hold the open root of the body in the plane y = Y (tagged farfield);
+                       --root-tol T is the capture distance, in mesh units (default 0.03)
+  --box-max X,Y,Z      drop the cells starting on or beyond this corner, uncut; each limit must be an octree face plane
   --fillet F           shell fillet radius at concave creases, in units of delta (default 1.0; 0 = plain offset)
   --feature-angle DEG  sharp-edge threshold (default 60): edges turning more get multiple layer directions (fans); smoother facet edges get smoothed
                        normals. 60 deg keeps the first cell's scaled Jacobian >= cos(30 deg) = 0.87 where an edge is smoothed
@@ -101,11 +104,14 @@ struct Cli {
     repair_sj: f64,
     domain_origin: Option<[f64; 3]>,
     domain_size: Option<f64>,
+    root_plane: Option<f64>,
+    root_tol: f64,
+    box_max: Option<[f64; 3]>,
 
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, grade: 0.25, h_max: f64::INFINITY, repair_sj: 0.05, domain_origin: None, domain_size: None };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, grade: 0.25, h_max: f64::INFINITY, repair_sj: 0.05, domain_origin: None, domain_size: None, root_plane: None, root_tol: 0.03, box_max: None };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -155,6 +161,9 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--repair-sj" => c.repair_sj = val("R")?.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).ok_or("--repair-sj: finite number >= 0")?,
             "--domain-size" => c.domain_size = Some(num(val("S")?, a)?),
             "--domain-origin" => c.domain_origin = Some(triple(&val("X,Y,Z")?, a)?),
+            "--root-plane" => c.root_plane = Some(val("Y")?.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("--root-plane: finite number")?),
+            "--root-tol" => c.root_tol = num(val("T")?, a)?,
+            "--box-max" => c.box_max = Some(triple(&val("X,Y,Z")?, a)?),
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
             s => {
                 if have_in {
@@ -306,6 +315,9 @@ fn run(c: &Cli) -> Result<(), String> {
     let ctr: Vec<f64> = (0..3).map(|k| 0.5 * (lo[k] + hi[k])).collect();
     let dy0_req = c.dy0.or_else(|| c.yplus.zip(c.re).map(|(y, re)| y * lb * (2.0 / (0.026 * re.powf(-1.0 / 7.0))).sqrt() / re));
     let mut n = c.layers.unwrap_or(12);
+    if n == 0 && (c.root_plane.is_some() || c.box_max.is_some()) {
+        return Err("half-domain options require at least one layer".into());
+    }
     let mut note = cap.clone();
     if let Some(d) = dy0_req {
         if d >= delta {
@@ -337,6 +349,9 @@ fn run(c: &Cli) -> Result<(), String> {
         grade: c.grade,
         h_max: c.h_max,
         repair_sj: c.repair_sj,
+        root_plane: c.root_plane,
+        root_tol: c.root_tol,
+        box_max: c.box_max,
         delta,
         opt: Options { fillet: c.fillet, graded_shell: c.graded, pillow_init: c.pillow_init, untangler: c.untangler, shell_centroid: c.shell_centroid, ..Options::default() },
         nlayers: n,
