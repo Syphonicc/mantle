@@ -23,3 +23,14 @@ of the square root size `--domain`, and the rectangle must enclose the body.
 python3 sfhm2d_v8.py --geom airfoil --bounds -4 8 -4 4 --domain 4 --lmin 3 --lmax 9 --out runs/v8/rect
 python3 test_sfhm2d_v8_domain.py
 ```
+
+
+v8 also supports file-based bodies and OpenFOAM patch names:
+```bash
+python3 sfhm2d_v8.py --geom main=main.dat,flap=flap.dat --bounds -8 12 -6 6 --domain 4 --lmin 4 --lmax 10 \
+    --body-patches --farfield-patch inout --sides symmetry --out runs/v8/two_element
+python3 test_sfhm2d_v8.py
+```
+Body files contain a title line followed by x y coordinates of a closed loop.
+One wall patch per body and a merged far-field patch are optional. The SU2 writer
+retains its original wall/farfield markers and rejects those two patch switches.
