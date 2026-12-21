@@ -65,6 +65,8 @@ pub struct MeshSpec {
     pub fan_bend: bool,
     /// wall-defined sub-spokes in sharp-edge fans with sectors wider than this many degrees (`fanrefine`); `None` = off
     pub fan_refine: Option<f64>,
+    /// Local surface sizes near features and span stations.
+    pub zones: crate::zones::Zones,
     /// `layerfix::untangle` rings
     pub untangle_rings: usize,
     /// `layerfix::relax_first_height` step, maximum and rounds
@@ -79,7 +81,7 @@ pub struct MeshSpec {
 
 impl Default for MeshSpec {
     fn default() -> Self {
-        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, untangle_rings: 2, relax_step: 3.0, relax_max: 1000.0, relax_rounds: 8, merge: None, merge_cap: 6, merge_passes: 4 }
+        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, zones: Default::default(), untangle_rings: 2, relax_step: 3.0, relax_max: 1000.0, relax_rounds: 8, merge: None, merge_cap: 6, merge_passes: 4 }
     }
 }
 
@@ -195,6 +197,10 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         let hmin = th.iter().cloned().fold(f64::INFINITY, f64::min);
         lvl = lvl.max(spec.lmax + ((cs / hmin).log2().ceil().max(0.0) as u8).min(spec.extra_levels));
         sf.tri_h = Some(th);
+    }
+    if let Some(hmin) = crate::zones::apply(&spec.zones, tris, h_surf, if spec.feature_angle > 0.0 { spec.feature_angle } else { 25.0 }, &mut sf.tri_h) {
+        let cs = spec.size / (1u64 << spec.lmax) as f64;
+        lvl = lvl.max(spec.lmax + (((cs / hmin).log2() - 1e-9).ceil().max(0.0) as u8).min(spec.extra_levels));
     }
     let t_sizing = t0.elapsed().as_secs_f64();
     let oc = Octree::build_clipped(tris, spec.origin, spec.size, lvl, &sf, 0, spec.mode, Clip::Shell { delta });

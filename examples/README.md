@@ -58,3 +58,13 @@ for reproducible parameter studies. With no switches the original defaults apply
 Use `on` or `off` for switches and `nearest` or `harmonic` for columns.
 For example: `--x-relax-step 2 --x-relax-max 100 --x-relax-rounds 4`.
 These are experiment controls and may require mesh quality checks for each case.
+
+
+## Local surface refinement zones
+
+`--x-feature-h H --x-feature-r R` requests an absolute surface cell size for
+triangle centroids within R of detected sharp curves. `--x-tip-h H --x-tip-y Y`
+requests a cell size on triangles with centroid y > Y. Zones combine with each
+other and existing sizing by taking the smallest size. `--x-extra-levels N`
+limits the additional octree depth. These experimental options work with the
+graded-shell controls for nonuniform shell cell sizes.

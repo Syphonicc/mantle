@@ -357,6 +357,12 @@ fn run(c: &Cli) -> Result<(), String> {
     for (name, value) in &c.study {
         study(&mut spec, name, value)?;
     }
+    if spec.zones.feature_h.is_some() && spec.zones.feature_r <= 0.0 {
+        return Err("--x-feature-h requires --x-feature-r".into());
+    }
+    if spec.zones.tip_h.is_some() && spec.zones.tip_y.is_none() {
+        return Err("--x-tip-h requires --x-tip-y".into());
+    }
     let r = pipeline::run_with(&tris, &spec, &c.out, Some(&geom))?;
     let params = report::Params {
         input: input.replace('\\', "/"),
@@ -436,6 +442,7 @@ fn study(s: &mut MeshSpec, name: &str, value: &str) -> Result<(), String> {
     let num = || value.parse::<f64>().ok().filter(|v| v.is_finite())
         .ok_or_else(|| format!("--x-{name}: finite number"));
     let integer = || value.parse::<usize>().map_err(|_| format!("--x-{name}: nonnegative integer"));
+    let positive = || num().and_then(|v| if v > 0.0 { Ok(v) } else { Err(format!("--x-{name}: positive number")) });
     let on = || match value {
         "on" => Ok(true),
         "off" => Ok(false),
@@ -470,6 +477,10 @@ fn study(s: &mut MeshSpec, name: &str, value: &str) -> Result<(), String> {
         "merge-cap" => s.merge_cap = value.parse::<u32>().map_err(|_| format!("--x-{name}: nonnegative integer"))?,
         "merge-passes" => s.merge_passes = integer()?,
         "untangle-rings" => s.untangle_rings = integer()?,
+        "feature-h" => s.zones.feature_h = Some(positive()?),
+        "feature-r" => s.zones.feature_r = positive()?,
+        "tip-h" => s.zones.tip_h = Some(positive()?),
+        "tip-y" => s.zones.tip_y = Some(num()?),
         _ => return Err(format!("unknown study setting --x-{name}")),
     }
     Ok(())

@@ -56,6 +56,7 @@ pub mod features;
 pub mod stl;
 pub mod sizing;
 pub mod pipeline;
+pub mod zones;
 pub mod quality;
 pub mod report;
 pub mod foldfree;
