@@ -540,24 +540,140 @@ impl Features {
         // ---- query grid over curve segments
         f.cell = (size / 48.0).max(1e-300);
         f.org = lo;
-        let cellof = |p: V3, c: f64, o: V3| -> (i32, i32, i32) { (((p[0] - o[0]) / c).floor() as i32, ((p[1] - o[1]) / c).floor() as i32, ((p[2] - o[2]) / c).floor() as i32) };
-        for (ci, c) in curves.iter().enumerate() {
-            for s in 0..c.pts.len() - 1 {
-                let (a, b) = (cellof(c.pts[s], f.cell, f.org), cellof(c.pts[s + 1], f.cell, f.org));
+        f.curves = curves;
+        f.corners = corners;
+        f.rebuild_grid();
+        st.seconds = t0.elapsed().as_secs_f64();
+        f.stats = st;
+        f
+    }
+
+    fn rebuild_grid(&mut self) {
+        self.grid.clear();
+        let (cell, org) = (self.cell, self.org);
+        let cellof = |p: V3| -> (i32, i32, i32) { (((p[0] - org[0]) / cell).floor() as i32, ((p[1] - org[1]) / cell).floor() as i32, ((p[2] - org[2]) / cell).floor() as i32) };
+        for (ci, c) in self.curves.iter().enumerate() {
+            for s in 0..c.pts.len().saturating_sub(1) {
+                let (a, b) = (cellof(c.pts[s]), cellof(c.pts[s + 1]));
                 for x in a.0.min(b.0)..=a.0.max(b.0) {
                     for y in a.1.min(b.1)..=a.1.max(b.1) {
                         for z in a.2.min(b.2)..=a.2.max(b.2) {
-                            f.grid.entry((x, y, z)).or_default().push((ci as u32, s as u32));
+                            self.grid.entry((x, y, z)).or_default().push((ci as u32, s as u32));
                         }
                     }
                 }
             }
         }
-        f.curves = curves;
-        f.corners = corners;
-        st.seconds = t0.elapsed().as_secs_f64();
-        f.stats = st;
-        f
+    }
+
+    /// Tight bends of convex curves become corners. A sharp edge whose direction turns by more than `deg` within an arc of length `len`
+    /// (the layer thickness) is, at the scale of the layers, a convex corner: its normal set spans a patch of the sphere (e.g. a flat wing
+    /// tip meeting a leading-edge nose of radius << layer thickness), and an edge fan, whose spokes rotate in the plane normal to the edge,
+    /// degenerates there because the edge direction itself rotates in that plane. The curve is split at the vertex of the largest turn within
+    /// such a window (not within `len / 2` of an existing end). Returns the number of new corners.
+    pub fn split_bends(&mut self, len: f64, deg: f64) -> usize {
+        if len <= 0.0 || self.curves.is_empty() {
+            return 0;
+        }
+        let lim = deg.to_radians();
+        let mut n = 0;
+        let mut ci = 0;
+        while ci < self.curves.len() {
+            let c = &self.curves[ci];
+            let m = c.pts.len();
+            if c.kind != Kind::Convex || m < 3 || n > 10000 {
+                ci += 1;
+                continue;
+            }
+            let mut cu = vec![0.0f64; m];
+            for j in 1..m {
+                cu[j] = cu[j - 1] + norm(sub(c.pts[j], c.pts[j - 1]));
+            }
+            let total = cu[m - 1];
+            let turn: Vec<f64> = (0..m)
+                .map(|j| {
+                    if j == 0 || j == m - 1 {
+                        return 0.0;
+                    }
+                    let (a, b) = (sub(c.pts[j], c.pts[j - 1]), sub(c.pts[j + 1], c.pts[j]));
+                    let (la, lb) = (norm(a), norm(b));
+                    if la <= 0.0 || lb <= 0.0 { 0.0 } else { (dot(a, b) / (la * lb)).clamp(-1.0, 1.0).acos() }
+                })
+                .collect();
+            // `ends: None` is a closed loop only when it returns to its start; an open curve without corner ends is left alone (no corner ids
+            // to attach the split to)
+            let closed = c.ends.is_none();
+            if closed && norm(sub(c.pts[0], c.pts[m - 1])) > 1e-12 * (1.0 + norm(c.pts[0])) {
+                ci += 1;
+                continue;
+            }
+            let mut best = (lim, usize::MAX);
+            let (mut k0, mut k1, mut sum) = (1usize, 1usize, 0.0f64);
+            for j in 1..m - 1 {
+                // window of vertices within len / 2 of vertex j (two pointers over the arc length)
+                while k1 < m - 1 && cu[k1] <= cu[j] + 0.5 * len {
+                    sum += turn[k1];
+                    k1 += 1;
+                }
+                while k0 < k1 && cu[k0] < cu[j] - 0.5 * len {
+                    sum -= turn[k0];
+                    k0 += 1;
+                }
+                if !closed && (cu[j] < 0.5 * len || total - cu[j] < 0.5 * len) {
+                    continue;
+                }
+                if sum > best.0 {
+                    best = (sum, j);
+                }
+            }
+            if best.1 == usize::MAX {
+                ci += 1;
+                continue;
+            }
+            // the vertex of the largest single turn within the winning window
+            let j0 = best.1;
+            let j = (1..m - 1).filter(|&k| (cu[k] - cu[j0]).abs() <= 0.5 * len).max_by(|&a, &b| turn[a].total_cmp(&turn[b])).unwrap_or(j0);
+            let j = if !closed && (cu[j] < 0.5 * len || total - cu[j] < 0.5 * len) { j0 } else { j };
+            self.split_curve_at(ci, j);
+            n += 1;
+        }
+        if n > 0 {
+            self.stats.corners = self.corners.len();
+            self.stats.convex_corners = self.corners.iter().filter(|c| c.kind == Kind::Convex).count();
+            self.stats.curves = self.curves.len();
+            self.rebuild_grid();
+        }
+        n
+    }
+
+    fn split_curve_at(&mut self, ci: usize, j: usize) {
+        let c = self.curves[ci].clone();
+        let nc = self.corners.len();
+        self.corners.push(Corner { p: c.pts[j], curves: Vec::new(), kind: c.kind });
+        match c.ends {
+            None => {
+                // closed loop (last point = first): reopen it at j, both ends on the new corner
+                let m = c.pts.len() - 1;
+                let mut pts: Vec<V3> = (0..m).map(|k| c.pts[(j + k) % m]).collect();
+                pts.push(c.pts[j]);
+                self.curves[ci].pts = pts;
+                self.curves[ci].ends = Some([nc, nc]);
+                self.corners[nc].curves = vec![ci, ci];
+            }
+            Some([e0, e1]) => {
+                let nb = self.curves.len();
+                self.curves[ci].pts = c.pts[..=j].to_vec();
+                self.curves[ci].ends = Some([e0, nc]);
+                self.curves.push(Curve { pts: c.pts[j..].to_vec(), kind: c.kind, ends: Some([nc, e1]), angle_deg: c.angle_deg });
+                self.corners[nc].curves = vec![ci, nb];
+                if e1 < self.corners.len() {
+                    let l = &mut self.corners[e1].curves;
+                    if let Some(k) = l.iter().rposition(|&x| x == ci) {
+                        l[k] = nb;
+                    }
+                }
+            }
+        }
     }
 
     /// Nearest point on any feature curve within `max_dist` of `p`.
@@ -723,6 +839,40 @@ mod tests {
             // every point of the curve lies on both surfaces: |x| = 0.6 (sphere)
             assert!(c.pts.iter().all(|p| (norm(*p) - 0.6).abs() < 2e-3));
         }
+    }
+
+    /// U-turn curve: two straight legs joined by a half circle of radius `r` in the xz plane, ends on two corners.
+    fn u_turn(r: f64) -> Features {
+        let mut pts: Vec<V3> = (0..=20).map(|k| [-1.0 + k as f64 * 0.05, 0.0, r]).collect();
+        for k in 1..40 {
+            let t = std::f64::consts::FRAC_PI_2 - std::f64::consts::PI * k as f64 / 40.0;
+            pts.push([r * t.cos(), 0.0, r * t.sin()]);
+        }
+        pts.extend((0..=20).map(|k| [-k as f64 * 0.05, 0.0, -r]));
+        let mut f = Features::empty();
+        f.cell = 0.1;
+        f.corners = vec![Corner { p: pts[0], curves: vec![0], kind: Kind::Convex }, Corner { p: *pts.last().unwrap(), curves: vec![0], kind: Kind::Convex }];
+        f.curves = vec![Curve { pts, kind: Kind::Convex, ends: Some([0, 1]), angle_deg: 90.0 }];
+        f.rebuild_grid();
+        f
+    }
+
+    #[test]
+    fn tight_bend_becomes_a_corner() {
+        // radius 0.01 << len 0.1: one corner at the apex of the U, curve split in two with consistent ends
+        let mut f = u_turn(0.01);
+        assert_eq!(f.split_bends(0.1, 60.0), 1);
+        assert_eq!(f.curves.len(), 2);
+        let c = &f.corners[2];
+        assert!(c.p[0] > 0.005 && c.p[2].abs() < 0.005, "corner at the apex: {:?}", c.p);
+        assert_eq!(f.curves[0].ends, Some([0, 2]));
+        assert_eq!(f.curves[1].ends, Some([2, 1]));
+        assert_eq!(f.corners[1].curves, vec![1]);
+        assert!(f.nearest_curve([-0.5, 0.0, -0.01], 1e-6).is_some_and(|h| h.curve == 1));
+        // a bend that is gentle at the layer scale (radius 1 >> len 0.1) stays one curve
+        let mut g = u_turn(1.0);
+        assert_eq!(g.split_bends(0.1, 60.0), 0);
+        assert_eq!(g.curves.len(), 1);
     }
 
     #[test]

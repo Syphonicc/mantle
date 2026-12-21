@@ -46,6 +46,8 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --foam-only          write only the OpenFOAM case
   --force              mesh even if the input checks find fatal problems (open / non-manifold / inconsistent / inward surface)
   --report-only        run the input checks and sizing warnings only, print them (and write CASE_DIR/mantle_report.md if -o is given), exit
+  --exp NAME[,NAME]    switch on experimental features (off by default, not validated as defaults; recorded in the report)
+  --list-exp           list the experimental features with their status and evidence, exit
   --quiet              no stdout summary
   --json               print the JSON summary instead of the text summary
   -h, --help           this text
@@ -94,10 +96,12 @@ struct Cli {
     json: bool,
     force: bool,
     report_only: bool,
+    exps: Vec<String>,
+    list_exp: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, exps: Vec::new(), list_exp: false };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -142,6 +146,8 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--json" => c.json = true,
             "--force" => c.force = true,
             "--report-only" => c.report_only = true,
+            "--exp" => c.exps.extend(val("name[,name...]")?.split(',').map(|s| s.to_string())),
+            "--list-exp" => c.list_exp = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
             s => {
                 if have_in {
@@ -150,6 +156,9 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
                 (c.input, have_in) = (PathBuf::from(s), true)
             }
         }
+    }
+    if c.list_exp {
+        return Ok(Some(c));
     }
     if !have_in || (!have_out && !c.report_only) {
         return Err("need INPUT.stl and -o CASE_DIR (see --help)".into());
@@ -378,11 +387,18 @@ fn run(c: &Cli) -> Result<(), String> {
     let full = report::Full { geom: &geom, sizing: &sizing, params: &params, mesh: &r.mesh };
     let verdict = report::verdict(&full).text().to_string();
     std::fs::create_dir_all(&c.out).map_err(|e| e.to_string())?;
-    std::fs::write(c.out.join("mantle_report.md"), report::markdown(&full)).map_err(|e| e.to_string())?;
+    let act = rcore::exp::active();
+    let mut md = report::markdown(&full);
+    if !act.is_empty() {
+        let line = format!("Experimental features on: {} (not validated as defaults; see `mantle --list-exp`)\n\n", act.join(", "));
+        md = md.replacen("## Summary\n\n", &format!("## Summary\n\n{line}"), 1);
+    }
+    std::fs::write(c.out.join("mantle_report.md"), md).map_err(|e| e.to_string())?;
     let curv_json = r.curv.as_ref().map_or("null".to_string(), |s| format!("{{\"c\": {}, \"h_min\": {:e}, \"h_max\": {:e}, \"refined_tris\": {}, \"sharp_tris\": {}, \"r_min\": {:e}}}", c.curv_c, s.h_min_used, s.h_max_used, s.n_refined, s.n_sharp_tris, s.r_min));
+    let exp_json = format!("[{}]", act.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "));
     let hdr = format!(
-        "{{\"input\": \"{}\", \"n_tris\": {}, \"bbox\": [[{:e}, {:e}, {:e}], [{:e}, {:e}, {:e}]], \"length\": {:e}, \"preset\": \"{}\", \"h_surf\": {:e}, \"delta\": {:e}, \"dy0\": {:e}, \"layers\": {}, \"growth\": {}, \"fillet\": {}, \"level\": {}, \"domain_side\": {:e}, \"cells\": {}, \"hex\": {}, \"poly\": {}, \"prism\": {}, \"pyramid\": {}, \"n_points\": {}, \"nonpositive_cells\": {}, \"orphan_faces\": {}, \"layer_nonpositive\": {}, \"layer_sj_min\": {:e}, \"core_sj_min\": {:e}, \"first_cell\": [{:e}, {:e}, {:e}], \"t\": {{\"octree\": {:.3}, \"hexcore\": {:.3}, \"layers\": {:.3}, \"foam\": {:.3}, \"su2\": {:.3}, \"total\": {:.3}}}, \"verdict\": \"{}\", \"curvature\": {}, \"leaves_per_level\": {:?}, \"pipeline\": ",
-        c.input.display().to_string().replace('\\', "/").replace('"', "'"), tris.len(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], lb, c.preset, h_surf, delta, r.dy0, n, c.growth, c.fillet, level, side, r.cells, r.hex_cells, r.poly_cells, r.n_prism, r.n_pyramid, r.n_points, r.nonpositive_cells, r.orphan_faces, r.layer_nonpositive, r.layer_sj_min, r.sj_min_core, r.first_min, r.first_median, r.first_max, r.t_octree, r.t_hexcore, r.t_layers, r.t_foam, r.t_su2, r.t_total, verdict.replace('"', "'"), curv_json, r.leaves_per_level
+        "{{\"experimental\": {}, \"input\": \"{}\", \"n_tris\": {}, \"bbox\": [[{:e}, {:e}, {:e}], [{:e}, {:e}, {:e}]], \"length\": {:e}, \"preset\": \"{}\", \"h_surf\": {:e}, \"delta\": {:e}, \"dy0\": {:e}, \"layers\": {}, \"growth\": {}, \"fillet\": {}, \"level\": {}, \"domain_side\": {:e}, \"cells\": {}, \"hex\": {}, \"poly\": {}, \"prism\": {}, \"pyramid\": {}, \"n_points\": {}, \"nonpositive_cells\": {}, \"orphan_faces\": {}, \"layer_nonpositive\": {}, \"layer_sj_min\": {:e}, \"core_sj_min\": {:e}, \"first_cell\": [{:e}, {:e}, {:e}], \"t\": {{\"octree\": {:.3}, \"hexcore\": {:.3}, \"layers\": {:.3}, \"foam\": {:.3}, \"su2\": {:.3}, \"total\": {:.3}}}, \"verdict\": \"{}\", \"curvature\": {}, \"leaves_per_level\": {:?}, \"pipeline\": ",
+        exp_json, c.input.display().to_string().replace('\\', "/").replace('"', "'"), tris.len(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], lb, c.preset, h_surf, delta, r.dy0, n, c.growth, c.fillet, level, side, r.cells, r.hex_cells, r.poly_cells, r.n_prism, r.n_pyramid, r.n_points, r.nonpositive_cells, r.orphan_faces, r.layer_nonpositive, r.layer_sj_min, r.sj_min_core, r.first_min, r.first_median, r.first_max, r.t_octree, r.t_hexcore, r.t_layers, r.t_foam, r.t_su2, r.t_total, verdict.replace('"', "'"), curv_json, r.leaves_per_level
     );
     let json = format!("{hdr}{}, {}}}\n", r.json, report::json_fields(&full));
     std::fs::write(c.out.join("mantle_summary.json"), &json).map_err(|e| e.to_string())?;
@@ -423,8 +439,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
         Ok(None) => println!("{HELP}"),
+        Ok(Some(c)) if c.list_exp => print!("{}", rcore::exp::listing()),
         Ok(Some(c)) => {
-            if let Err(e) = run(&c) {
+            if let Err(e) = rcore::exp::set(&c.exps).and_then(|_| run(&c)) {
                 eprintln!("mantle: error: {e}");
                 std::process::exit(1);
             }

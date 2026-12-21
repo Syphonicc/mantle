@@ -1104,6 +1104,16 @@ struct Col {
     tri: u32,
 }
 
+/// Experimental `ortho-smooth`: lateral-move cap of the layer Laplacian sweeps (degrees)
+fn exp_ortho() -> Option<f64> {
+    crate::exp::param("ortho-smooth", 20.0)
+}
+
+/// Experimental `frustum-fallback`: certified frustum fallback for invalid layer cells
+fn exp_fallback() -> bool {
+    crate::exp::on("frustum-fallback")
+}
+
 /// Ranking of a layer mesh (smaller is better): topological defects (orphan faces / orientation mismatches are holes), invalid cells, bad face pyramids, then the worst Jacobian.
 fn mesh_key(st: &LayerStats) -> (usize, usize, usize, f64) {
     (st.orient_mismatch + st.nonmanifold, st.n_nonpositive, st.n_bad_pyr, -st.sj_min.max(-1.0))
@@ -1124,7 +1134,43 @@ pub fn build(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
     build_one(hc, tris, opt)
 }
 
+/// Layer build with edge-node release: the repair rounds of `build_rounds` run first with every edge-node curve on; if invalid cells remain
+/// on edge-node fans, those curves (and the curves sharing a corner with them) fall back to proximity clustering and the repair rounds run
+/// again from scratch (the wall-node merges of the first run belong to the old layout). The better result by `mesh_key` is kept; at most
+/// two release steps. A/B: MANTLE_NO_EDGE_RELEASE.
 fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
+    let t0 = Instant::now();
+    let nv = hc.shell.pts.len();
+    let mut ef = vec![false; nv];
+    let (mut b, mut en) = build_rounds(hc, tris, opt, &ef);
+    if std::env::var_os("MANTLE_NO_EDGE_RELEASE").is_none() {
+        for _ in 0..2 {
+            if b.stats.n_nonpositive == 0 {
+                break;
+            }
+            let mut changed = false;
+            for &i in &en {
+                changed |= !ef[i as usize];
+                ef[i as usize] = true;
+            }
+            if !changed {
+                break;
+            }
+            let (c, en2) = build_rounds(hc, tris, opt, &ef);
+            if mesh_key(&c.stats) < mesh_key(&b.stats) {
+                b = c;
+                en = en2;
+            } else {
+                break;
+            }
+        }
+    }
+    b.stats.t_layers = t0.elapsed().as_secs_f64();
+    b
+}
+
+/// The repair rounds of one layer build with the edge-node columns `ef` released; returns the mesh and the edge-node columns to release next.
+fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> (LayerMesh, Vec<u32>) {
     let t0 = Instant::now();
     let bvh = Bvh::new(tris);
     let harmonic = opt.columns == Columns::Harmonic;
@@ -1134,18 +1180,29 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
     } else {
         (Vec::new(), None)
     };
-    let feat = if opt.features || opt.edge_nodes { Features::detect(tris, &FeatureOptions { angle_deg: if opt.feature_angle > 0.0 { opt.feature_angle } else { FeatureOptions::default().angle_deg } }) } else { Features::empty() };
+    let mut feat = if opt.features || opt.edge_nodes { Features::detect(tris, &FeatureOptions { angle_deg: if opt.feature_angle > 0.0 { opt.feature_angle } else { FeatureOptions::default().angle_deg } }) } else { Features::empty() };
+    // tight bends of sharp curves (turning > 60 deg within one layer thickness) are corners at the layer scale (A/B: MANTLE_NO_BEND_CORNERS)
+    if opt.edge_nodes && std::env::var_os("MANTLE_NO_BEND_CORNERS").is_none() {
+        let sh = &hc.shell;
+        let step = (sh.pts.len() / 2000).max(1);
+        let mut d: Vec<f64> = sh.pts.iter().step_by(step).map(|&p| norm(sub(p, bvh.closest(p).1))).collect();
+        d.sort_by(|a, b| a.total_cmp(b));
+        if !d.is_empty() {
+            feat.split_bends(d[d.len() / 2], 60.0);
+        }
+    }
     let mut forced: Vec<(u32, u32)> = Vec::new();
     // columns switched from their streamline to the straight chord to their wall node (repair of cells next to straight merged columns)
     let mut fs: Vec<bool> = vec![false; hc.shell.pts.len()];
     let mut best: Option<LayerMesh> = None;
     // every round as (n_nonpositive, -sj_min, number of forced merges, switched columns): the best few are polished at the end
-    let mut cands: Vec<((usize, usize, usize, f64), usize, Vec<bool>)> = Vec::new();
+    let mut best_en: Vec<u32> = Vec::new();
+    let mut cands: Vec<((usize, usize, usize, f64), usize, Vec<bool>, Vec<bool>)> = Vec::new();
     let (mut rounds, mut stale) = (0, 0);
-    let mut best_state: (usize, Vec<bool>) = (0, Vec::new());
+    let mut best_state: (usize, Vec<bool>, Vec<bool>) = (0, Vec::new(), Vec::new());
     let mut pass0 = 0;
     loop {
-        let (mut lm, pairs, badc) = build_pass(hc, &bvh, opt, &forced, &fs, &traces, &feat, false);
+        let (mut lm, pairs, badc, bad_en) = build_pass(hc, &bvh, opt, &forced, &fs, ef, &traces, &feat, false);
         lm.stats.repair_rounds = rounds;
         lm.stats.repair_merges = forced.len();
         if rounds == 0 {
@@ -1153,10 +1210,11 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
         }
         // keep the best round (fewest invalid cells, then largest minimum Jacobian): repairs may help one place and hurt another
         let better = best.as_ref().is_none_or(|b| mesh_key(&lm.stats) < mesh_key(&b.stats));
-        cands.push((mesh_key(&lm.stats), forced.len(), fs.clone()));
+        cands.push((mesh_key(&lm.stats), forced.len(), fs.clone(), ef.to_vec()));
         if better {
             stale = 0;
-            best_state = (forced.len(), fs.clone());
+            best_state = (forced.len(), fs.clone(), ef.to_vec());
+            best_en = bad_en;
             best = Some(lm);
         } else {
             stale += 1;
@@ -1171,7 +1229,7 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
                 let mut o2 = opt.clone();
                 o2.repair_sj = 0.0;
                 for _ in 0..60 {
-                    let (lm, pairs, _) = build_pass(hc, &bvh, &o2, &fz, &best_state.1, &traces, &feat, false);
+                    let (lm, pairs, _, en_fix) = build_pass(hc, &bvh, &o2, &fz, &best_state.1, &best_state.2, &traces, &feat, false);
                     let done = lm.stats.nonmanifold == 0;
                     let stuck = pairs.is_empty();
                     if done || mesh_key(&lm.stats) < mesh_key(&b.stats) {
@@ -1181,8 +1239,9 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
                         // earlier rounds' candidates index prefixes of the old `forced`: replace them all by the repaired state
                         forced = fz.clone();
                         cands.clear();
-                        cands.push((mesh_key(&lm.stats), forced.len(), best_state.1.clone()));
+                        cands.push((mesh_key(&lm.stats), forced.len(), best_state.1.clone(), best_state.2.clone()));
                         b = lm;
+                        best_en = en_fix.clone();
                     }
                     if done || stuck {
                         break;
@@ -1196,10 +1255,10 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
             if opt.smooth_sweeps > 0 {
                 cands.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
                 let key = |l: &LayerMesh| mesh_key(&l.stats);
-                let mut top: Option<(LayerMesh, Vec<(u32, u32)>)> = None;
+                let mut top: Option<(LayerMesh, Vec<(u32, u32)>, Vec<u32>)> = None;
                 let ncand = if b.stats.n_nonpositive + b.stats.n_bad_pyr > 0 { 3 } else { 1 };
                 // the candidates are independent: polish them concurrently
-                let results: Vec<(LayerMesh, Vec<(u32, u32)>)> = std::thread::scope(|sc| {
+                let results: Vec<(LayerMesh, Vec<(u32, u32)>, Vec<u32>)> = std::thread::scope(|sc| {
                     let hs: Vec<_> = cands
                         .iter()
                         .take(ncand)
@@ -1207,21 +1266,22 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
                             let (bvh, traces, forced, feat) = (&bvh, &traces, &forced, &feat);
                             sc.spawn(move || {
                                 let fz = forced[..c.1].to_vec();
-                                let (lm2, _, _) = build_pass(hc, bvh, opt, &fz, &c.2, traces, feat, true);
-                                (lm2, fz)
+                                let (lm2, _, _, en2) = build_pass(hc, bvh, opt, &fz, &c.2, &c.3, traces, feat, true);
+                                (lm2, fz, en2)
                             })
                         })
                         .collect();
                     hs.into_iter().map(|h| h.join().unwrap()).collect()
                 });
-                for (lm2, fz) in results {
+                for (lm2, fz, en2) in results {
                     if top.as_ref().is_none_or(|t| key(&lm2) < key(&t.0)) {
-                        top = Some((lm2, fz));
+                        top = Some((lm2, fz, en2));
                     }
                 }
                 if let Some(t) = top {
                     let (r, m) = (b.stats.repair_rounds, t.1.len());
                     b = t.0;
+                    best_en = t.2;
                     b.stats.repair_rounds = r;
                     b.stats.repair_merges = m;
                 }
@@ -1231,7 +1291,7 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
             b.stats.feat = feat.stats.clone();
             b.stats.laplace = hstats;
             b.stats.t_layers = t0.elapsed().as_secs_f64();
-            return b;
+            return (b, best_en);
         }
         forced.extend(pairs);
         for i in newfs {
@@ -1362,11 +1422,13 @@ struct EdgeNodes {
     bad_patterns: usize,
     /// columns moved to the node of a quad neighbour on another curve / across a corner (cross-curve pass)
     cross_moves: usize,
+    /// per column: feature curve of its node (`NONE` = none)
+    curve: Vec<u32>,
 }
 
 impl EdgeNodes {
     fn none(nv: usize) -> EdgeNodes {
-        EdgeNodes { id: vec![NONE; nv], n_nodes: 0, violations: 0, bad_patterns: 0, cross_moves: 0 }
+        EdgeNodes { id: vec![NONE; nv], n_nodes: 0, violations: 0, bad_patterns: 0, cross_moves: 0, curve: vec![NONE; nv] }
     }
 }
 
@@ -1939,6 +2001,7 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
             }
         };
         en.id[i] = id;
+        en.curve[i] = ci as u32;
         cols[i].w = npos[id as usize];
     }
     en.n_nodes = en.id.iter().filter(|&&e| e != NONE).collect::<std::collections::BTreeSet<_>>().len();
@@ -2048,10 +2111,16 @@ fn layer_cell_sj(pts: &[V3], l: [u32; 4], u: [u32; 4]) -> f64 {
 /// fraction of a fan spoke's length over which it turns from the edge-normal plane to its chord (`LayerOptions::fan_bend`)
 const FAN_BEND: f64 = 0.3;
 
-fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)], fs: &[bool], traces: &[TraceOut], feat: &Features, polish: bool) -> (LayerMesh, Vec<(u32, u32)>, Vec<u32>) {
+/// `ef`: columns released from the curve nodes of `edge_nodes` (their fan produced an invalid cell in an earlier round; they keep their
+/// proximity foot). Returns the mesh, the wall-node pairs to merge, the curved columns of invalid cells and the edge-node columns to release:
+/// every column of a curve node that a column of an invalid cell sits on.
+fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)], fs: &[bool], ef: &[bool], traces: &[TraceOut], feat: &Features, polish: bool) -> (LayerMesh, Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
     let t0 = Instant::now();
     let mut bad_pairs: Vec<(u32, u32)> = Vec::new();
+    let (mut fb_ok, mut fb_bad) = (0usize, 0usize);
     let mut bad_cols: Vec<u32> = Vec::new();
+    // all columns of invalid cells (for the edge-node release)
+    let mut bad_any: Vec<u32> = Vec::new();
     let (sh, base) = (&hc.shell, &hc.mesh);
     let n = opt.n.max(1);
     let nv = sh.pts.len();
@@ -2095,7 +2164,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     for (&i, &f) in &sh.foot {
         cols[i as usize] = Col { w: f, tri: bvh.closest(f).2 };
     }
-    let skip_en: Vec<bool> = (0..nv).map(|i| snapped[i]).collect();
+    let skip_en: Vec<bool> = (0..nv).map(|i| snapped[i] || ef.get(i).copied().unwrap_or(false)).collect();
     let mut en = if opt.edge_nodes && opt.cont == 0 { edge_nodes(sh, &mut cols, feat, opt.dy0, size, &skip_en, bvh) } else { EdgeNodes::none(nv) };
     // station wall nodes: one node id per distinct station point (ids above the curve nodes), so the fan of a station is exactly its columns
     {
@@ -2114,6 +2183,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
         st.station_cols = sh.foot.len();
     }
     let eid = &en.id;
+    let en_curve = &en.curve;
     st.edge_cols = eid.iter().filter(|&&e| e != NONE).count();
     st.edge_node_count = en.n_nodes;
     st.edge_violations = en.violations;
@@ -2537,6 +2607,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     let mut native: Map<u32, (u8, [u32; 8])> = Map::default();
     let mut kinds: Vec<Kind> = Vec::with_capacity(nq * n);
     let mut cell_layer: Vec<u8> = Vec::with_capacity(nq * n);
+    let mut bad_q = vec![false; nq];
     let (mut sjm, mut sjh, mut sjp, mut sjy) = (f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY);
     for (qi, q) in sh.quads.iter().enumerate() {
         let qv = [q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize];
@@ -2633,7 +2704,30 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
             if opt.repair_sj > 0.0 && !sj.is_nan() && (sj <= 0.0 || (k == 0 && sj < opt.repair_sj)) {
                 repair_pick(k, &qv, &wid, &cols, sh, forced, &snapped, &mut bad_pairs);
             }
+            // Experimental `frustum-fallback`: certified frustum fallback. An invalid cell's quad collapses to one foot w (all four columns merged)
+            // when w lies in the kernel of the cone over the shell quad: det(p_i - w, p_i+1 - w, c - w) > 0 for every shell edge (c = quad centroid)
+            if opt.repair_sj > 0.0 && sj <= 0.0 && exp_fallback() {
+                let p: Vec<V3> = qv.iter().map(|&i| sh.pts[i]).collect();
+                let w = qv.iter().fold([0.0; 3], |a, &i| [0, 1, 2].map(|d| a[d] + 0.25 * cols[i].w[d]));
+                let c = p.iter().fold([0.0; 3], |a, x| [0, 1, 2].map(|d| a[d] + 0.25 * x[d]));
+                let vols: Vec<f64> = (0..4).map(|t| dot(cross(sub(p[t], w), sub(p[(t + 1) % 4], w)), sub(c, w))).collect();
+                let ok = vols.iter().all(|&v| v > 0.0) || vols.iter().all(|&v| v < 0.0);
+                if ok {
+                    fb_ok += 1;
+                    for t in 0..4 {
+                        let (a, b) = (qv[t], qv[(t + 1) % 4]);
+                        let pr = (a.min(b) as u32, a.max(b) as u32);
+                        if wid[a] != wid[b] && !forced.contains(&pr) && !bad_pairs.contains(&pr) {
+                            bad_pairs.push(pr);
+                        }
+                    }
+                } else {
+                    fb_bad += 1;
+                }
+            }
             if sj <= 0.0 {
+                bad_q[qi] = true;
+                bad_any.extend(qv.iter().map(|&i| i as u32));
                 bad_cols.extend(qv.iter().filter(|&&i| curved[i]).map(|&i| i as u32));
             }
             if !sj.is_nan() {
@@ -2726,6 +2820,9 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
                     st.n_nonpositive += 1;
                     sjm = sjm.min(-1.0);
                 }
+                if score <= -1.0 {
+                    bad_any.extend(pvu.iter().map(|&i| i as u32));
+                }
                 bad_cols.extend(pvu.iter().filter(|&&i| curved[i]).map(|&i| i as u32));
                 if opt.repair_sj > 0.0 {
                     let b0 = bad_pairs.len();
@@ -2770,6 +2867,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
             }
             if vol <= 0.0 {
                 let q = &sh.quads[i / n];
+                bad_any.extend(q.iter().cloned());
                 bad_cols.extend(q.iter().filter(|&&v| curved[v as usize]).cloned());
                 st.nonpositive_poly += 1;
                 st.n_nonpositive += 1;
@@ -2855,7 +2953,52 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     let nodes: Vec<u32> = (0..nv).flat_map(|i| (0..=n).map(move |k| (i, k))).map(|(i, k)| node(i, k)).collect();
     bad_cols.sort_unstable();
     bad_cols.dedup();
-    (LayerMesh { mesh, stats: st, nodes, cell_layer }, bad_pairs, bad_cols)
+    // Experimental `predict-invalid`: a priori validity of the straight-spoke stack of every shell quad. Spokes x_i(t) = w_i + t d_i,
+    // d_i = shell vertex - foot; corner Jacobian at corner a: det(x_b(t) - x_a(t), x_d(t) - x_a(t), d_a), quadratic in t; sampled on (0, 1].
+    // Compared with the quads that actually hold an invalid cell in this pass (precision / recall of the prediction).
+    if crate::exp::on("predict-invalid") {
+        let (mut tp, mut fp, mut fneg) = (0usize, 0usize, 0usize);
+        for (qi, q) in sh.quads.iter().enumerate() {
+            let qv = [q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize];
+            let d: Vec<V3> = qv.iter().map(|&i| sub(sh.pts[i], cols[i].w)).collect();
+            let x = |c: usize, s: f64| -> V3 { [0, 1, 2].map(|e| cols[qv[c]].w[e] + s * d[c][e]) };
+            let mut inv = false;
+            for si in 1..=32 {
+                let s = si as f64 / 32.0;
+                let ref_j = { let (a, b, c) = (x(0, 1.0), x(1, 1.0), x(3, 1.0)); dot(cross(sub(b, a), sub(c, a)), d[0]).signum() };
+                for c in 0..4 {
+                    let (a, b, e) = (x(c, s), x((c + 1) % 4, s), x((c + 3) % 4, s));
+                    let j = dot(cross(sub(b, a), sub(e, a)), d[c]);
+                    if j * ref_j <= 0.0 && norm(sub(b, a)) > 0.0 && norm(sub(e, a)) > 0.0 {
+                        inv = true;
+                    }
+                }
+                if inv { break; }
+            }
+            match (inv, bad_q[qi]) { (true, true) => tp += 1, (true, false) => fp += 1, (false, true) => fneg += 1, _ => {} }
+        }
+        eprintln!("EXPPRED polish={} predicted_and_bad={} predicted_only={} bad_not_predicted={} quads={}", polish, tp, fp, fneg, nq);
+    }
+    if exp_fallback() {
+        eprintln!("EXPFB pass polish={} nonpos={} certified={} no_kernel={}", polish, st.n_nonpositive, fb_ok, fb_bad);
+    }
+    // edge-node release: every column of a feature curve with a node under an invalid cell. A partial release (one fan) leaves released
+    // proximity feet next to node feet, which breaks the fan structure on both sides; a whole curve falls back to proximity clustering.
+    let mut rel: std::collections::HashSet<u32> = bad_any.iter().map(|&i| en_curve[i as usize]).filter(|&c| c != NONE).collect();
+    // with the curves that share a corner with a released curve: a corner where one curve keeps its node fan and the other is released
+    // mixes both layouts in the corner quads (A/B: MANTLE_NO_CORNER_RELEASE)
+    if std::env::var_os("MANTLE_NO_CORNER_RELEASE").is_none() {
+        let ring: Vec<u32> = rel
+            .iter()
+            .filter_map(|&c| feat.curves[c as usize].ends)
+            .flat_map(|e| e.into_iter())
+            .filter(|&e| e < feat.corners.len())
+            .flat_map(|e| feat.corners[e].curves.iter().map(|&c| c as u32))
+            .collect();
+        rel.extend(ring);
+    }
+    let bad_en: Vec<u32> = if rel.is_empty() { Vec::new() } else { (0..nv as u32).filter(|&i| rel.contains(&en_curve[i as usize])).collect() };
+    (LayerMesh { mesh, stats: st, nodes, cell_layer }, bad_pairs, bad_cols, bad_en)
 }
 
 /// `foam_pyramid_score` of a cell given by its outward faces (any polyhedron: the layer cells over band polygons).
@@ -3171,6 +3314,7 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
     let frozen = band_columns(sh);
     let cols: Vec<usize> = (0..nv).filter(|&v| active[v] && !frozen[v]).collect();
     let colors = color_columns(&cols, &vq, sh, nv);
+    let ortho = exp_ortho();
     let smooth_col = |pts: &mut [V3], i: usize| -> usize {
         let mut moved = 0;
             for k in 1..n {
@@ -3212,6 +3356,22 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
             if before >= 0.6 {
                 continue;
             }
+            // Experimental `ortho-smooth`: a sideways move d tilts the faces to the levels above / below by ~atan(d / t_k);
+            // cap the lateral part of the move at min(t_lo, t_hi) * tan(theta)
+            if let Some(th) = ortho {
+                let (lo, hi) = (pts[node(i, k - 1) as usize], pts[node(i, k + 1) as usize]);
+                let tk = norm(sub(old, lo)).min(norm(sub(hi, old)));
+                let ax = sub(hi, lo);
+                let an = norm(ax).max(1e-300);
+                let c = dot(dv, ax) / (an * an);
+                let lat = [dv[0] - c * ax[0], dv[1] - c * ax[1], dv[2] - c * ax[2]];
+                let ln = norm(lat);
+                let cap = tk * th.to_radians().tan();
+                if ln > cap {
+                    let s = cap / ln;
+                    dv = [c * ax[0] + s * lat[0], c * ax[1] + s * lat[1], c * ax[2] + s * lat[2]];
+                }
+            }
             let d_old = if k == 1 { bvh.closest(old).0 } else { 0.0 };
             let w0 = pts[node(i, 0) as usize];
             let c_old = norm(sub(old, w0));
@@ -3232,6 +3392,7 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
         moved
     };
     let mut moves = 0;
+    let sweeps = if crate::exp::on("no-layer-sweeps") { 0 } else { sweeps };
     for _ in 0..sweeps {
         let moved = par_colors(&colors, pts, &smooth_col);
         moves += moved;

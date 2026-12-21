@@ -578,6 +578,11 @@ pub fn relax_first_height(hc: &HexCore, lm: &mut LayerMesh, step: f64, max_facto
         crate::tree::par_map(&all, |&c| valid(pts, c))
     };
     st.bad_before = ok.iter().filter(|&&b| !b).count();
+    // Experimental `relax-need`: OpenFOAM validity of every layer cell at the requested first height
+    let need_rule = crate::exp::on("relax-need");
+    // global OpenFOAM test (the one the keep decision uses); layer cell c of this pass is mesh cell first_layer + c when the counts agree
+    let foam0: Vec<bool> = if need_rule { foam_invalid(&lm.mesh, first_layer) } else { Vec::new() };
+    let gmap = need_rule && lm.mesh.cells.len() - first_layer == cells.len();
     let mut mult = vec![1.0f64; nv];
     let mut adj: Vec<Vec<u32>> = vec![Vec::new(); nv];
     for qd in &sh.quads {
@@ -738,6 +743,43 @@ pub fn relax_first_height(hc: &HexCore, lm: &mut LayerMesh, step: f64, max_facto
                 break;
             }
         }
+    }
+    // Experimental `relax-need`: a lift costs wall resolution (y+) over the column's wall face; it is worth that only where it made a cell
+    // pass OpenFOAM's tests that failed at the requested height. Lifted columns without such a cell of their own, and more than
+    // MANTLE_EXP_RELAX_RING (default 1) shell-edge rings away from one, are restored. Not working yet: the fixes rely on the broad lift.
+    if need_rule {
+        // columns whose lift fixed one of their own cells, grown by `ring` shell-edge rings (the gradual neighbour lifts those fixes rely on)
+        let ring: usize = std::env::var("MANTLE_EXP_RELAX_RING").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        let mut keep: Vec<bool> = {
+            let fa = foam_invalid(&lm.mesh, first_layer);
+            if !gmap {
+                eprintln!("EXPRELAX no cell map: layer cells {} vs {}", lm.mesh.cells.len() - first_layer, cells.len());
+            }
+            (0..nv).map(|i| own_col[i] && mult[i] > 1.0 && (!gmap || col_cells[i].iter().any(|&c| foam0[first_layer + c as usize] && !fa[first_layer + c as usize]))).collect()
+        };
+        for _ in 0..ring {
+            let cur = keep.clone();
+            for i in 0..nv {
+                if cur[i] {
+                    for &j in &adj[i] {
+                        keep[j as usize] = true;
+                    }
+                }
+            }
+        }
+        let mut restored = 0usize;
+        for i in 0..nv {
+            if own_col[i] && mult[i] > 1.0 && !keep[i] {
+                for k in 1..n {
+                    lm.mesh.points[node(i, k) as usize] = orig[i][k];
+                }
+                mult[i] = 1.0;
+                restored += 1;
+            }
+        }
+        let pts = &lm.mesh.points;
+        ok = crate::tree::par_map(&all, |&c| valid(pts, c));
+        eprintln!("EXPRELAX restored={} still_lifted={}", restored, mult.iter().filter(|&&m| m > 1.0).count());
     }
     // The relaxation exists to make cells valid for the solvers: keep it only when it lowers the number of cells failing OpenFOAM's tests
     // (its own certificate also flags cells OpenFOAM and SU2 accept, and lifting those can break neighbours); otherwise restore the requested

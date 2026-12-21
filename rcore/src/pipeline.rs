@@ -210,7 +210,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         let b = crate::edgeband::bands(&hc.shell, tris, ang, delta, &crate::edgeband::GridOptions::default());
         eprintln!("edgeband {} \"seconds\": {:.3}", b.json(), te.elapsed().as_secs_f64());
     }
-    if std::env::var_os("MANTLE_E3").is_some() {
+    if crate::exp::on("edge-bands") {
         // edge-aligned shell (stages E3/E4): band meshes applied to the hex core; the layer step builds prisms over the band polygons
         let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
         let e3 = crate::edgeshell::apply(&mut hc, tris, ang, &crate::edgeshell::E3Options::default());
