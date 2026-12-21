@@ -22,6 +22,11 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --h-surf H           surface cell size (default bbox length / preset divisor)
   --farfield F         domain side = F * bbox length, cube centred on the body (default 5)
   --level L            octree depth (default: smallest with side/2^L <= h_surf)
+  --domain-origin X,Y,Z --domain-size S  place the octree cube explicitly (default: centred on the body, side from --farfield)
+  --grade G --h-max H --repair-sj R      bulk size gradation (default 0.25), largest cell (default none), layer repair threshold (default 0.05)
+  --root-plane Y       half domain: hold the open root of the body in the plane y = Y (tagged farfield);
+                       --root-tol T is the capture distance, in mesh units (default 0.03)
+  --box-max X,Y,Z      drop the cells starting on or beyond this corner, uncut; each limit must be an octree face plane
   --fillet F           shell fillet radius at concave creases, in units of delta (default 1.0; 0 = plain offset)
   --feature-angle DEG  sharp-edge threshold (default 60): edges turning more get multiple layer directions (fans); smoother facet edges get smoothed
                        normals. 60 deg keeps the first cell's scaled Jacobian >= cos(30 deg) = 0.87 where an edge is smoothed
@@ -94,10 +99,19 @@ struct Cli {
     json: bool,
     force: bool,
     report_only: bool,
+    grade: f64,
+    h_max: f64,
+    repair_sj: f64,
+    domain_origin: Option<[f64; 3]>,
+    domain_size: Option<f64>,
+    root_plane: Option<f64>,
+    root_tol: f64,
+    box_max: Option<[f64; 3]>,
+
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, grade: 0.25, h_max: f64::INFINITY, repair_sj: 0.05, domain_origin: None, domain_size: None, root_plane: None, root_tol: 0.03, box_max: None };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -142,6 +156,14 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--json" => c.json = true,
             "--force" => c.force = true,
             "--report-only" => c.report_only = true,
+            "--grade" => c.grade = num(val("G")?, a)?,
+            "--h-max" => c.h_max = num(val("H")?, a)?,
+            "--repair-sj" => c.repair_sj = val("R")?.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).ok_or("--repair-sj: finite number >= 0")?,
+            "--domain-size" => c.domain_size = Some(num(val("S")?, a)?),
+            "--domain-origin" => c.domain_origin = Some(triple(&val("X,Y,Z")?, a)?),
+            "--root-plane" => c.root_plane = Some(val("Y")?.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("--root-plane: finite number")?),
+            "--root-tol" => c.root_tol = num(val("T")?, a)?,
+            "--box-max" => c.box_max = Some(triple(&val("X,Y,Z")?, a)?),
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
             s => {
                 if have_in {
@@ -283,9 +305,9 @@ fn run(c: &Cli) -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut side = c.farfield * lb;
+    let mut side = c.domain_size.unwrap_or(c.farfield * lb);
     let level = c.level.unwrap_or_else(|| (side / h_surf).log2().ceil().clamp(1.0, 16.0) as u8);
-    if c.level.is_none() {
+    if c.level.is_none() && c.domain_size.is_none() {
         // the finest octree cell is exactly h_surf (the domain grows to h_surf 2^level >= the requested far field): a thin body with a shell several
         // cells thick (delta / cell > 2) folds at its trailing edge, which a cell size drifting below h_surf with the level rounding caused
         side = h_surf * (1u64 << level) as f64;
@@ -293,6 +315,9 @@ fn run(c: &Cli) -> Result<(), String> {
     let ctr: Vec<f64> = (0..3).map(|k| 0.5 * (lo[k] + hi[k])).collect();
     let dy0_req = c.dy0.or_else(|| c.yplus.zip(c.re).map(|(y, re)| y * lb * (2.0 / (0.026 * re.powf(-1.0 / 7.0))).sqrt() / re));
     let mut n = c.layers.unwrap_or(12);
+    if n == 0 && (c.root_plane.is_some() || c.box_max.is_some()) {
+        return Err("half-domain options require at least one layer".into());
+    }
     let mut note = cap.clone();
     if let Some(d) = dy0_req {
         if d >= delta {
@@ -317,11 +342,16 @@ fn run(c: &Cli) -> Result<(), String> {
         eprintln!("note: {note}");
     }
     let spec = MeshSpec {
-        origin: [ctr[0] - side / 2.0, ctr[1] - side / 2.0, ctr[2] - side / 2.0],
+        origin: c.domain_origin.unwrap_or([ctr[0] - side / 2.0, ctr[1] - side / 2.0, ctr[2] - side / 2.0]),
         size: side,
         lmax: level,
         h_surf,
-        grade: 0.25,
+        grade: c.grade,
+        h_max: c.h_max,
+        repair_sj: c.repair_sj,
+        root_plane: c.root_plane,
+        root_tol: c.root_tol,
+        box_max: c.box_max,
         delta,
         opt: Options { fillet: c.fillet, graded_shell: c.graded, pillow_init: c.pillow_init, untangler: c.untangler, shell_centroid: c.shell_centroid, ..Options::default() },
         nlayers: n,
@@ -419,6 +449,14 @@ fn print_text(c: &Cli, r: &Summary, nt: usize, lo: [f64; 3], hi: [f64; 3], g: [f
     println!("output     {}", Path::new(&c.out).display());
 }
 
+fn triple(v: &str, option: &str) -> Result<[f64; 3], String> {
+    let x: Vec<f64> = v.split(',').filter_map(|x| x.parse::<f64>().ok().filter(|x| x.is_finite())).collect();
+    match (x.as_slice(), v.split(',').count()) {
+        (&[a, b, c], 3) => Ok([a, b, c]),
+        _ => Err(format!("{option}: need X,Y,Z, got '{v}'")),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
@@ -432,6 +470,34 @@ fn main() {
         Err(e) => {
             eprintln!("mantle: {e}");
             std::process::exit(2);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_domain_args() {
+        let args = ["input.stl", "-o", "case", "--domain-origin", "-2,-1,0",
+                    "--domain-size", "4", "--grade", "0.5", "--h-max", "0.25",
+                    "--repair-sj", "0"].map(String::from);
+        let c = parse_args(&args).unwrap().unwrap();
+        assert_eq!(c.domain_origin, Some([-2.0, -1.0, 0.0]));
+        assert_eq!(c.domain_size, Some(4.0));
+        assert_eq!(c.grade, 0.5);
+        assert_eq!(c.h_max, 0.25);
+        assert_eq!(c.repair_sj, 0.0);
+    }
+
+    #[test]
+    fn rejects_bad_domain_args() {
+        for (flag, value) in [("--domain-origin", "0,1"), ("--domain-size", "-1"),
+                              ("--repair-sj", "NaN"), ("--repair-sj", "-1")] {
+            let args = ["input.stl", "-o", "case", flag, value].map(String::from);
+            assert!(parse_args(&args).is_err());
         }
     }
 }
