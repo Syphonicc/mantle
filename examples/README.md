@@ -41,3 +41,30 @@ consistently oriented (outward normals) surface; units are kept.
     source /usr/lib/openfoam/openfoam2512/etc/bashrc
     checkMesh -case CASE_DIR
     SU2_CFD your_config.cfg                  # MESH_FILENAME= CASE_DIR/mesh.su2, MARKER_HEATFLUX/ISOTHERMAL= ( wall ), MARKER_FAR= ( farfield )
+
+
+## Experimental study settings
+
+The `--x-NAME VALUE` switches expose existing pipeline and optimiser settings
+for reproducible parameter studies. With no switches the original defaults apply.
+
+| Group | Names (after `--x-`) |
+|---|---|
+| Layer construction | snap, hg-k, features, cont, cont-rings, zip, smooth, columns |
+| Octree | extra-levels |
+| Pillow optimisation | gamma, theta-max, core-move, opt-cap, opt-ring, opt-sweeps, sj-remove, fillet-k |
+| Layer repair | relax-step, relax-max, relax-rounds, merge, merge-cap, merge-passes, untangle-rings |
+
+Use `on` or `off` for switches and `nearest` or `harmonic` for columns.
+For example: `--x-relax-step 2 --x-relax-max 100 --x-relax-rounds 4`.
+These are experiment controls and may require mesh quality checks for each case.
+
+
+## Local surface refinement zones
+
+`--x-feature-h H --x-feature-r R` requests an absolute surface cell size for
+triangle centroids within R of detected sharp curves. `--x-tip-h H --x-tip-y Y`
+requests a cell size on triangles with centroid y > Y. Zones combine with each
+other and existing sizing by taking the smallest size. `--x-extra-levels N`
+limits the additional octree depth. These experimental options work with the
+graded-shell controls for nonuniform shell cell sizes.
