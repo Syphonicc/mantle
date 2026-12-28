@@ -46,6 +46,8 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --foam-only          write only the OpenFOAM case
   --force              mesh even if the input checks find fatal problems (open / non-manifold / inconsistent / inward surface)
   --report-only        run the input checks and sizing warnings only, print them (and write CASE_DIR/mantle_report.md if -o is given), exit
+  --no-layers-at X,Y,Z,R  remove the boundary layers within R of the point (columns there get evenly spaced cells, blended over two rings;
+                       repeatable). For spots the report flags, when resolved layers there are not worth the cell quality
   --exp NAME[,NAME]    switch on experimental features (off by default, not validated as defaults; recorded in the report)
   --list-exp           list the experimental features with their status and evidence, exit
   --quiet              no stdout summary
@@ -88,6 +90,7 @@ struct Cli {
     fan_align: (bool, bool),
     fan_bend: bool,
     fan_refine: Option<f64>,
+    no_layers: Vec<([f64; 3], f64)>,
     curv_c: f64,
     h_min: Option<f64>,
     su2: bool,
@@ -101,7 +104,7 @@ struct Cli {
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, exps: Vec::new(), list_exp: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new(), curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, exps: Vec::new(), list_exp: false };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -146,6 +149,13 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--json" => c.json = true,
             "--force" => c.force = true,
             "--report-only" => c.report_only = true,
+            "--no-layers-at" => {
+                let v: Vec<f64> = val("x,y,z,r")?.split(',').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "--no-layers-at: need x,y,z,r".to_string())?;
+                if v.len() != 4 || !v.iter().all(|x| x.is_finite()) || v[3] <= 0.0 {
+                    return Err("--no-layers-at: need x,y,z,r with r > 0".into());
+                }
+                c.no_layers.push(([v[0], v[1], v[2]], v[3]));
+            }
             "--exp" => c.exps.extend(val("name[,name...]")?.split(',').map(|s| s.to_string())),
             "--list-exp" => c.list_exp = true,
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
@@ -189,46 +199,111 @@ fn growth_needed(h: f64, n: usize, dy0: f64) -> f64 {
     hi
 }
 
+type V3 = [f64; 3];
+fn sub3(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn dot3(a: V3, b: V3) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross3(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+/// Inward-ray thickness at triangle `t`: ray along -n from its centroid, first hit distance (Moller-Trumbore over all triangles).
+fn ray_thickness(tris: &[Tri], t: &Tri, eps: f64) -> Option<f64> {
+    let n = cross3(sub3(t[1], t[0]), sub3(t[2], t[0]));
+    let nl = dot3(n, n).sqrt();
+    if nl < 1e-300 {
+        return None;
+    }
+    let o = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+    let d = n.map(|x| -x / nl);
+    let mut best = f64::INFINITY;
+    for u in tris {
+        let (e1, e2) = (sub3(u[1], u[0]), sub3(u[2], u[0]));
+        let pv = cross3(d, e2);
+        let det = dot3(e1, pv);
+        if det.abs() < 1e-300 {
+            continue;
+        }
+        let tv = sub3(o, u[0]);
+        let a = dot3(tv, pv) / det;
+        let q = cross3(tv, e1);
+        let b = dot3(d, q) / det;
+        if a < 0.0 || b < 0.0 || a + b > 1.0 {
+            continue;
+        }
+        let dist = dot3(e2, q) / det;
+        if dist > eps && dist < best {
+            best = dist;
+        }
+    }
+    best.is_finite().then_some(best)
+}
+
 /// Thickness scale of the body: the smaller of the shortest bbox side and twice the median inward-ray thickness (rays along -n from up to 300 triangle
 /// centroids, first hit distance, Moller-Trumbore); robust against thin trailing edges because only the median is used.
 fn thickness(tris: &[Tri], bbox_min_side: f64) -> f64 {
-    let (sub, dot, cross) = (|a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]], |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2], |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]);
+    let eps = 1e-9 * bbox_min_side.max(1e-300);
     let step = (tris.len() / 300).max(1);
-    let mut th: Vec<f64> = Vec::new();
-    for t in tris.iter().step_by(step) {
-        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
-        let nl = dot(n, n).sqrt();
-        if nl < 1e-300 {
-            continue;
-        }
-        let o = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
-        let d = n.map(|x| -x / nl);
-        let mut best = f64::INFINITY;
-        for u in tris {
-            let (e1, e2) = (sub(u[1], u[0]), sub(u[2], u[0]));
-            let pv = cross(d, e2);
-            let det = dot(e1, pv);
-            if det.abs() < 1e-300 {
-                continue;
-            }
-            let tv = sub(o, u[0]);
-            let a = dot(tv, pv) / det;
-            let q = cross(tv, e1);
-            let b = dot(d, q) / det;
-            if a < 0.0 || b < 0.0 || a + b > 1.0 {
-                continue;
-            }
-            let dist = dot(e2, q) / det;
-            if dist > 1e-9 * bbox_min_side.max(1e-300) && dist < best {
-                best = dist;
-            }
-        }
-        if best.is_finite() {
-            th.push(best);
-        }
-    }
+    let mut th: Vec<f64> = tris.iter().step_by(step).filter_map(|t| ray_thickness(tris, t, eps)).collect();
     th.sort_by(|a, b| a.partial_cmp(b).unwrap());
     if th.is_empty() { bbox_min_side } else { bbox_min_side.min(2.0 * th[th.len() / 2]) }
+}
+
+/// Thickness of the thinnest large part. The surface is split into parts at sharp edges (dihedral > `angle`, welded vertices); every part with at
+/// least 5 % of the wall area gets its own scale, 2 x the median ray thickness of up to 100 of its triangles. Returns (scale, area share) of the
+/// thinnest such part. A global median misses a thin part next to a thick one (a wing on a fuselage: the median is the fuselage diameter).
+fn part_thickness(tris: &[Tri], angle: f64, bbox_min_side: f64) -> Option<(f64, f64)> {
+    use std::collections::HashMap;
+    let eps = 1e-9 * bbox_min_side.max(1e-300);
+    let mut vid: HashMap<[u64; 3], u32> = HashMap::new();
+    let tv: Vec<[u32; 3]> = tris.iter().map(|t| t.map(|p| { let k = p.map(f64::to_bits); let n = vid.len() as u32; *vid.entry(k).or_insert(n) })).collect();
+    let nrm: Vec<V3> = tris.iter().map(|t| { let n = cross3(sub3(t[1], t[0]), sub3(t[2], t[0])); let l = dot3(n, n).sqrt().max(1e-300); n.map(|x| x / l) }).collect();
+    let area: Vec<f64> = tris.iter().map(|t| { let n = cross3(sub3(t[1], t[0]), sub3(t[2], t[0])); 0.5 * dot3(n, n).sqrt() }).collect();
+    let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (i, v) in tv.iter().enumerate() {
+        for k in 0..3 {
+            let (a, b) = (v[k], v[(k + 1) % 3]);
+            edges.entry((a.min(b), a.max(b))).or_default().push(i);
+        }
+    }
+    let mut par: Vec<usize> = (0..tris.len()).collect();
+    fn find(par: &mut [usize], mut x: usize) -> usize {
+        while par[x] != x {
+            par[x] = par[par[x]];
+            x = par[x];
+        }
+        x
+    }
+    let c = angle.to_radians().cos();
+    for ts in edges.values() {
+        if ts.len() == 2 && dot3(nrm[ts[0]], nrm[ts[1]]) > c {
+            let (a, b) = (find(&mut par, ts[0]), find(&mut par, ts[1]));
+            par[a] = b;
+        }
+    }
+    let mut parts: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..tris.len() {
+        let r = find(&mut par, i);
+        parts.entry(r).or_default().push(i);
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let total: f64 = area.iter().sum();
+    let mut best: Option<(f64, f64)> = None;
+    for ids in parts.values() {
+        let share = ids.iter().map(|&i| area[i]).sum::<f64>() / total.max(1e-300);
+        if share < 0.05 {
+            continue;
+        }
+        let mut th: Vec<f64> = ids.iter().step_by((ids.len() / 100).max(1)).filter_map(|&i| ray_thickness(tris, &tris[i], eps)).collect();
+        if th.is_empty() {
+            continue;
+        }
+        th.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let s = 2.0 * th[th.len() / 2];
+        if best.is_none_or(|(b, _)| s < b) {
+            best = Some((s, share));
+        }
+    }
+    best
 }
 
 fn t(x: f64) -> String {
@@ -259,7 +334,16 @@ fn run(c: &Cli) -> Result<(), String> {
         return Err("degenerate STL: zero extent".into());
     }
     let div = match c.preset.as_str() { "coarse" => 32.0, "fine" => 80.0, _ => 48.0 };
-    let tscale = thickness(&tris, (0..3).map(|k| hi[k] - lo[k]).fold(f64::INFINITY, f64::min));
+    let bb_min = (0..3).map(|k| hi[k] - lo[k]).fold(f64::INFINITY, f64::min);
+    let mut tscale = thickness(&tris, bb_min);
+    // a part at least twice thinner than the global scale (a wing on a fuselage) sets the scale; single-part wings and bodies are unchanged
+    let mut part_note = String::new();
+    if c.delta.is_none() && std::env::var_os("MANTLE_NO_PART_THICKNESS").is_none() {
+        if let Some((ps, share)) = part_thickness(&tris, c.angle, bb_min).filter(|&(ps, _)| ps < 0.5 * tscale) {
+            part_note = format!(" from its thinnest part ({:.0} % of the wall; the whole-body median gives {tscale:.4e})", 100.0 * share);
+            tscale = ps;
+        }
+    }
     let mut h_surf = c.h_surf.unwrap_or(lb / div);
     let mut delta = c.delta.unwrap_or(4.0 * h_surf);
     let mut cap = String::new();
@@ -268,7 +352,7 @@ fn run(c: &Cli) -> Result<(), String> {
         if c.h_surf.is_none() {
             h_surf = delta / 2.0;
         }
-        cap = format!("thin body (thickness scale {tscale:.4e}): delta capped to {delta:.4e} (0.5 t), h_surf {h_surf:.4e} (= delta/2)");
+        cap = format!("thin body (thickness scale {tscale:.4e}{part_note}): delta capped to {delta:.4e} (0.5 t), h_surf {h_surf:.4e} (= delta/2)");
     } else if delta > 0.5 * tscale && !c.quiet && !c.json {
         eprintln!("warning: delta {delta:.3e} > 0.5 x thickness scale {tscale:.3e}: thin parts may produce an invalid shell");
     }
@@ -349,6 +433,7 @@ fn run(c: &Cli) -> Result<(), String> {
         fan_align: c.fan_align,
         fan_bend: c.fan_bend,
         fan_refine: c.fan_refine,
+        no_layers: c.no_layers.clone(),
         curv: CurvOptions { c: c.curv_c, h_min: c.h_min.unwrap_or(0.0), ..CurvOptions::default() },
         write_foam: c.foam,
         write_su2: c.su2,
@@ -379,12 +464,13 @@ fn run(c: &Cli) -> Result<(), String> {
         layer_cells: r.layer_cells,
         orphan_faces: r.orphan_faces,
         layer_nonpositive: r.layer_nonpositive,
+        folds: r.folds,
         layer_sj_min: r.layer_sj_min,
         su2_nonpositive: r.su2_nonpositive,
         first: [r.first_min, r.first_median, r.first_max],
         volume: r.volume,
     };
-    let full = report::Full { geom: &geom, sizing: &sizing, params: &params, mesh: &r.mesh };
+    let full = report::Full { geom: &geom, sizing: &sizing, params: &params, mesh: &r.mesh, treated: &r.treated };
     let verdict = report::verdict(&full).text().to_string();
     std::fs::create_dir_all(&c.out).map_err(|e| e.to_string())?;
     let act = rcore::exp::active();
@@ -450,5 +536,32 @@ fn main() {
             eprintln!("mantle: {e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// closed axis-aligned box as 12 outward triangles
+    fn boxtris(lo: V3, hi: V3) -> Vec<Tri> {
+        let p = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+        let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        quads.iter().flat_map(|q| [[p(q[0]), p(q[1]), p(q[2])], [p(q[0]), p(q[2]), p(q[3])]]).collect()
+    }
+
+    #[test]
+    fn thin_part_next_to_thick_body_sets_the_scale() {
+        // a unit cube and, apart from it, a 0.05 thick plate: the whole-body median sees the cube, the plate's faces are a thin part
+        let mut tris = boxtris([0.0; 3], [1.0; 3]);
+        tris.extend(boxtris([2.0, 0.0, 0.0], [3.0, 1.0, 0.05]));
+        let glob = thickness(&tris, 1.0);
+        let (ps, share) = part_thickness(&tris, 60.0, 0.05).expect("parts");
+        assert!(glob >= 1.0 - 1e-9, "{glob}");
+        assert!((ps - 0.1).abs() < 1e-9 && share > 0.05, "{ps} {share}");
+        // a single box: every face is a part, none thinner than the box itself
+        let one = boxtris([0.0; 3], [1.0, 1.0, 0.5]);
+        let (ps, _) = part_thickness(&one, 60.0, 0.5).expect("parts");
+        assert!(ps >= 1.0 - 1e-9, "{ps}");
     }
 }

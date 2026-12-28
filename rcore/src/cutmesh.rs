@@ -676,6 +676,113 @@ impl CutMesh {
         (fc, cells)
     }
 
+    /// OpenFOAM's validity of one cell as a score, from the same geometry as `foam_geom` (area-weighted face centres, volume-weighted cell
+    /// centre): -1 for a non-positive volume, else the smallest cosine between a face's outward area vector and the vector from the cell
+    /// centre to the face centre. Positive exactly when the cell passes the volume and face-pyramid tests `foam_invalid` uses.
+    pub fn foam_cell_score(&self, c: usize) -> f64 {
+        let cl = &self.cells[c];
+        let mut fgs: Vec<(V3, V3, f64)> = Vec::with_capacity(cl.faces.len());
+        for &fi in &cl.faces {
+            let f = &self.faces[fi as usize];
+            let p: Vec<V3> = f.verts.iter().map(|&v| self.points[v as usize]).collect();
+            let n = p.len();
+            let sign = if f.owner as usize == c { 1.0 } else { -1.0 };
+            if n == 3 {
+                let sv = cross(sub(p[1], p[0]), sub(p[2], p[0])).map(|x| 0.5 * x);
+                fgs.push((sv, [0, 1, 2].map(|d| (p[0][d] + p[1][d] + p[2][d]) / 3.0), sign));
+                continue;
+            }
+            let mut c0 = [0.0; 3];
+            for q in &p {
+                for d in 0..3 {
+                    c0[d] += q[d] / n as f64;
+                }
+            }
+            let tri = |i: usize| {
+                let (a, b) = (p[i], p[(i + 1) % n]);
+                (cross(sub(b, a), sub(c0, a)), [0, 1, 2].map(|d| a[d] + b[d] + c0[d]))
+            };
+            let mut sn = [0.0; 3];
+            for i in 0..n {
+                let t = tri(i).0;
+                for d in 0..3 {
+                    sn[d] += t[d];
+                }
+            }
+            let l = dot(sn, sn).sqrt();
+            let hat = sn.map(|x| x / l.max(1e-300));
+            let (mut sa, mut sac) = (0.0, [0.0; 3]);
+            for i in 0..n {
+                let (t, cc) = tri(i);
+                let a = dot(t, hat);
+                sa += a;
+                for d in 0..3 {
+                    sac[d] += a * cc[d];
+                }
+            }
+            let ctr = if sa.abs() > 1e-300 { sac.map(|x| x / 3.0 / sa) } else { c0 };
+            fgs.push((sn.map(|x| 0.5 * x), ctr, sign));
+        }
+        let m = fgs.len().max(1) as f64;
+        let ec = fgs.iter().fold([0.0; 3], |a, x| [a[0] + x.1[0] / m, a[1] + x.1[1] / m, a[2] + x.1[2] / m]);
+        let (mut vol, mut cw) = (0.0, [0.0; 3]);
+        for &(sv, fc, sign) in &fgs {
+            let pv = sign * dot(sv, sub(fc, ec)) / 3.0;
+            vol += pv;
+            for d in 0..3 {
+                cw[d] += pv * (0.75 * fc[d] + 0.25 * ec[d]);
+            }
+        }
+        if vol <= 0.0 {
+            return -1.0;
+        }
+        let cc = cw.map(|x| x / vol);
+        let mut worst = f64::INFINITY;
+        for &(sv, fc, sign) in &fgs {
+            let d = sub(fc, cc);
+            worst = worst.min(sign * dot(sv, d) / (dot(sv, sv).sqrt() * dot(d, d).sqrt()).max(1e-300));
+        }
+        worst
+    }
+
+    /// Whether the SU2 writer can write cell `c` validly: as its native element (prism / pyramid / tet / hex with positive corner
+    /// Jacobians) or decomposed into pyramids and tets about one apex.
+    pub fn su2_cell_ok(&self, c: usize) -> bool {
+        let pts = &self.points;
+        let cl = &self.cells[c];
+        if let Some(&(ty, e)) = self.native.get(&(c as u32)) {
+            let n = if ty == 13 { 6 } else if ty == 10 { 4 } else { 5 };
+            if crate::su2::element_valid(ty, &e[..n].iter().map(|&i| pts[i as usize]).collect::<Vec<V3>>()) {
+                return true;
+            }
+        }
+        if cl.hex.is_some_and(|h| crate::su2::element_valid(12, &h.iter().map(|&i| pts[i as usize]).collect::<Vec<V3>>())) {
+            return true;
+        }
+        let polys: Vec<(&[u32], bool)> = cl.faces.iter().map(|&f| (self.faces[f as usize].verts.as_slice(), self.faces[f as usize].owner as usize == c)).collect();
+        crate::su2::polys_decomposable(pts, &polys)
+    }
+
+    /// SU2 validity score in [-1, 1]: the native element's (prism / pyramid / tet / hex) worst corner, else the apex decomposition score.
+    pub fn su2_cell_score(&self, c: usize) -> f64 {
+        let pts = &self.points;
+        let cl = &self.cells[c];
+        let mut nat: Option<f64> = None;
+        if let Some(&(ty, e)) = self.native.get(&(c as u32)) {
+            let n = if ty == 13 { 6 } else if ty == 10 { 4 } else { 5 };
+            nat = Some(crate::su2::element_score(ty, &e[..n].iter().map(|&i| pts[i as usize]).collect::<Vec<V3>>()));
+        } else if let Some(h) = cl.hex {
+            nat = Some(crate::su2::element_score(12, &h.iter().map(|&i| pts[i as usize]).collect::<Vec<V3>>()));
+        }
+        // a cell with a native element is judged on it alone: the apex decomposition the writer falls back to allows a small negative slack,
+        // and relaxing native cells into that slack gave SU2 4x more distorted pyramids on M6 y+1 (148 -> 672)
+        if let Some(s) = nat {
+            return s;
+        }
+        let polys: Vec<(&[u32], bool)> = cl.faces.iter().map(|&f| (self.faces[f as usize].verts.as_slice(), self.faces[f as usize].owner as usize == c)).collect();
+        crate::su2::polys_score(pts, &polys)
+    }
+
     /// Volume of cell `c` from the closed surface triangulated with face-centre fans (vertex average).
     pub fn cell_volume(&self, c: usize) -> f64 {
         let polys = self.cell_polys(c);
@@ -1074,12 +1181,27 @@ impl CutMesh {
         if merges == 0 {
             return (0, unmergeable, (0..nc as u32).collect());
         }
+        let newid = self.apply_groups(&mut parent);
+        (merges, unmergeable, newid)
+    }
+
+    /// Apply a union-find forest of cell groups (`parent`): faces internal to a group are dropped, every group becomes one polyhedral cell
+    /// (single cells keep their data). Returns old cell -> new cell id.
+    fn apply_groups(&mut self, parent: &mut [u32]) -> Vec<u32> {
+        fn find(p: &mut [u32], mut x: u32) -> u32 {
+            while p[x as usize] != x {
+                p[x as usize] = p[p[x as usize] as usize];
+                x = p[x as usize];
+            }
+            x
+        }
+        let nc = self.cells.len();
         // apply: group representative = smallest member
         let mut newid = vec![NONE; nc];
         let mut rep: Vec<u32> = Vec::new(); // new id -> representative old id
         let mut root_new: Map<u32, u32> = Map::default();
         for c in 0..nc as u32 {
-            let r = find(&mut parent, c);
+            let r = find(parent, c);
             let id = *root_new.entry(r).or_insert_with(|| {
                 rep.push(r);
                 rep.len() as u32 - 1
@@ -1121,7 +1243,82 @@ impl CutMesh {
         }
         self.faces = faces;
         self.cells = cells;
-        (merges, unmergeable, newid)
+        newid
+    }
+
+    /// Is the union of the cells `un` (distinct ids) a valid cell: closed, OpenFOAM's cell checks about its centre, decomposable for SU2.
+    pub fn group_valid(&self, un: &[u32], fg: &[(V3, V3)]) -> bool {
+        let set: std::collections::HashSet<u32> = un.iter().copied().collect();
+        let inside = |x: u32| x != NONE && set.contains(&x);
+        let mut fo: Vec<(u32, bool)> = Vec::new();
+        for &m in un {
+            for &f in &self.cells[m as usize].faces {
+                let fc = &self.faces[f as usize];
+                if !(inside(fc.owner) && inside(fc.neigh)) {
+                    fo.push((f, inside(fc.owner)));
+                }
+            }
+        }
+        if self.foam_cell_check(&fo, fg).is_none() {
+            return false;
+        }
+        let polys: Vec<(&[u32], bool)> = fo.iter().map(|&(f, o)| (self.faces[f as usize].verts.as_slice(), o)).collect();
+        Self::polys_closed(&polys) && crate::su2::polys_decomposable(&self.points, &polys)
+    }
+
+    /// Drop the points no face uses (left inside merged cells) and renumber the rest; SU2's partitioner fails on unreferenced points. Native
+    /// element tables are remapped. Returns old -> new point id (`NONE` for dropped points).
+    pub fn compact_points_map(&mut self) -> Vec<u32> {
+        let mut used = vec![false; self.points.len()];
+        for f in &self.faces {
+            for &v in &f.verts {
+                used[v as usize] = true;
+            }
+        }
+        let mut map = vec![NONE; self.points.len()];
+        let mut pts = Vec::with_capacity(self.points.len());
+        for (i, p) in self.points.iter().enumerate() {
+            if used[i] {
+                map[i] = pts.len() as u32;
+                pts.push(*p);
+            }
+        }
+        if pts.len() == self.points.len() {
+            return (0..self.points.len() as u32).collect();
+        }
+        self.points = pts;
+        for f in &mut self.faces {
+            for v in &mut f.verts {
+                *v = map[*v as usize];
+            }
+        }
+        for c in self.cells.iter_mut() {
+            if let Some(h) = c.hex.as_mut() {
+                for v in h.iter_mut() {
+                    *v = map[*v as usize];
+                }
+            }
+        }
+        for (ty, e) in self.native.values_mut() {
+            let k = match *ty { 13 => 6, 14 => 5, 10 => 4, _ => 8 };
+            for v in e.iter_mut().take(k) {
+                *v = map[*v as usize];
+            }
+        }
+        map
+    }
+
+    /// Merge each of the disjoint cell groups into one cell (no checks here; see `group_valid`). Returns old cell -> new cell id.
+    pub fn merge_groups(&mut self, groups: &[Vec<u32>]) -> Vec<u32> {
+        let mut parent: Vec<u32> = (0..self.cells.len() as u32).collect();
+        for g in groups {
+            if let Some(&r) = g.iter().min() {
+                for &m in g {
+                    parent[m as usize] = r;
+                }
+            }
+        }
+        self.apply_groups(&mut parent)
     }
 }
 

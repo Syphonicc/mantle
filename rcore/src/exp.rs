@@ -34,6 +34,20 @@ pub const LIST: &[Exp] = &[
         evidence: "as ortho-smooth, with more skewed faces (m6like y+1: 195 vs 143); mirror-symmetric failures on m6like",
     },
     Exp {
+        name: "sweep-invalid",
+        env: "MANTLE_EXP_SWEEP_INVALID",
+        status: "not working",
+        what: "the Laplacian sweeps of the layer nodes start only around quads holding an invalid cell (min scaled Jacobian or face-pyramid score below 1e-3; MANTLE_EXP_SWEEP_INVALID=value overrides it) instead of every quad below 0.15",
+        evidence: "y+1 inverted cells vs default / no-layer-sweeps: junction 125 vs 162 / 5, wing2 6 vs 0 / 10, m6like 28 vs 30 / 2: the sweeps around the invalid cells themselves do the damage",
+    },
+    Exp {
+        name: "layer-fallback",
+        env: "MANTLE_EXP_LAYER_FALLBACK",
+        status: "default",
+        what: "cells still invalid after the first-height relaxation: straighten their columns, move the wall nodes of folded wall faces along the wall, merge their layer range of the stack into one cell, or merge the whole stacks of the region (no layers there); every treated place is listed in the report ('What mantle changed') and the cellSet mantleTreatedCells. Default since 22 Dec 2026 (MANTLE_NO_FALLBACK=1 switches it off); the name is kept so older scripts still work",
+        evidence: "y+1 negative-volume cells: cylinder 26 -> 0, junction 162 -> 63, wing2 6 -> 6, Ahmed 5 -> 5, m6like 30 -> 29; wall on target within 0.4 %; no-op without invalid cells. Remaining places are mostly folded wall faces at fans (close edges, tip corners). SU2 RANS on the junction, 400 iterations: density residual flat at 1e-5.3 vs rising to 1e-3.9 untreated",
+    },
+    Exp {
         name: "frustum-fallback",
         env: "MANTLE_EXP_FALLBACK",
         status: "not working",

@@ -1,6 +1,5 @@
 #!/bin/bash
-# v4: BIN overrides the mantle binary (env vars such as MANTLE_* pass through the capped scopes).
-# v3 of relax_matrix_v2.sh: CASES env (space-separated: m6 m6y1 w2def w2y1 sphere box) selects cases; v2: also M6 y+1 (benchmark command) with an SU2 load check. Regression for relax-first changes at default settings: M6 default, wing2 default and y+1 (benchmark sizes), sphere, box. Per case: inverted
+# v4: BIN env overrides the binary. v3 of relax_matrix_v2.sh: CASES env (space-separated: m6 m6y1 w2def w2y1 sphere box) selects cases; v2: also M6 y+1 (benchmark command) with an SU2 load check. Regression for relax-first changes at default settings: M6 default, wing2 default and y+1 (benchmark sizes), sphere, box. Per case: inverted
 # cells, relax / merge stats, checkMesh verdict, wall first-cell metric (wall_layer_stats_v1.py). Output: runs/sk/relax_$T.jsonl.
 cd "$(dirname "$(readlink -f "$0")")"
 source /usr/lib/openfoam/openfoam2512/etc/bashrc >/dev/null 2>&1

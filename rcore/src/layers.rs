@@ -259,6 +259,10 @@ pub struct LayerStats {
     pub band_cells: usize,
     pub band_nonpos: usize,
     pub station_cols: usize,
+    /// fold fixup: wall faces folded against their shell quad before the fixup, absorb merges kept, folded faces left
+    pub folded_before: usize,
+    pub fold_merges: usize,
+    pub folded_after: usize,
 }
 
 impl LayerStats {
@@ -266,8 +270,8 @@ impl LayerStats {
         let fin = |x: f64| if x.is_finite() { x } else { f64::NAN };
         let (sj_min_hex, sj_min_prism, sj_min_pyramid) = (fin(self.sj_min_hex), fin(self.sj_min_prism), fin(self.sj_min_pyramid));
         format!(
-            "{{\"layers\": {}, \"dy0\": {:e}, \"growth\": {}, \"snap\": {}, \"repair_sj\": {}, \"repair_rounds\": {}, \"repair_merges\": {}, \"columns\": {}, \"layer_cells\": {{\"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"poly\": {}}}, \"wall_faces\": {}, \"wall_tris\": {}, \"wall_nodes\": {}, \"merged_wall_nodes\": {}, \"shell_quads\": {}, \"degenerate_quads\": {}, \"layer_sj_min\": {:e}, \"layer_sj_min_by_type\": {{\"hex\": {:e}, \"prism\": {:e}, \"pyramid\": {:e}}}, \"n_layer_sj_below_0p1\": {}, \"n_layer_sj_below_0p2\": {}, \"n_layer_nonpositive\": {}, \"nonpositive_poly\": {}, \"first_cell_height\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"max_rel_dev_from_dy0\": {:e}}}, \"columns_clamped\": {}, \"growth_used\": [{:.6}, {:.6}], \"column_height\": [{:e}, {:e}], \"stack_err_max\": {:e}, \"column_crossings\": {}, \"orient_mismatch\": {}, \"layer_nonmanifold\": {}, \"columns_mode\": \"{}\", \"n_cols\": {}, \"n_fallback_cols\": {}, \"n_curved_cols\": {}, \"n_straight_merged_cols\": {}, \"path_ratio_max\": {:.4}, \"first_dist\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"merged_min\": {:e}, \"merged_max\": {:e}, \"n_off_10pct\": {}, \"n_off_10pct_merged\": {}}}, \"laplace\": {}, \"smooth_moves\": {}, \"bad_cells\": [{}], \"n_bad_pyr\": {}, \"pass0_nonpositive\": {}, \"prepolish_nonpositive\": {}, \"features\": {}, \"feat_corner_cols\": {}, \"feat_curve_cols\": {}, \"edge_cols\": {}, \"edge_nodes\": {}, \"edge_violations\": {}, \"edge_bad_patterns\": {}, \"edge_cross_moves\": {}, \"cont_cols\": {}, \"zip_pairs\": {}, \"zip_levels\": {:?}, \"t_layers\": {:.3}}}",
-            self.layers, self.dy0, self.growth, self.snap, self.repair_sj, self.repair_rounds, self.repair_merges, self.columns, self.hex, self.prism, self.pyramid, self.poly, self.wall_faces, self.wall_tris, self.wall_nodes, self.merged_wall_nodes, self.shell_quads, self.degenerate_quads, self.sj_min, sj_min_hex, sj_min_prism, sj_min_pyramid, self.n_below_0p1, self.n_below_0p2, self.n_nonpositive, self.nonpositive_poly, self.first_min, self.first_median, self.first_max, self.first_rel_dev_max, self.columns_clamped, self.growth_min, self.growth_max, self.height_min, self.height_max, self.stack_err_max, self.column_crossings, self.orient_mismatch, self.nonmanifold, if self.harmonic { "harmonic" } else { "nearest" }, self.columns, self.n_fallback_cols, self.n_curved_cols, self.n_straight_merged_cols, self.path_ratio_max, fin(self.first_dist_min), fin(self.first_dist_median), fin(self.first_dist_max), fin(self.first_dist_merged_min), fin(self.first_dist_merged_max), self.first_dist_off10, self.first_dist_off10_merged, self.laplace.as_ref().map_or("null".to_string(), |h| h.json()), self.smooth_moves, self.bad_cells.iter().map(|(w, k, sj)| format!("[{:.4}, {:.4}, {:.4}, {}, {:.3}]", w[0], w[1], w[2], k, sj)).collect::<Vec<_>>().join(", "), self.n_bad_pyr, self.pass0_nonpos, self.prepolish_nonpos, self.feat.json(), self.feat_corner_cols, self.feat_curve_cols, self.edge_cols, self.edge_node_count, self.edge_violations, self.edge_bad_patterns, self.edge_cross_moves, self.cont_cols, self.zip_pairs, self.zip_levels, self.t_layers
+            "{{\"layers\": {}, \"dy0\": {:e}, \"growth\": {}, \"snap\": {}, \"repair_sj\": {}, \"repair_rounds\": {}, \"repair_merges\": {}, \"columns\": {}, \"layer_cells\": {{\"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"poly\": {}}}, \"wall_faces\": {}, \"wall_tris\": {}, \"wall_nodes\": {}, \"merged_wall_nodes\": {}, \"shell_quads\": {}, \"degenerate_quads\": {}, \"layer_sj_min\": {:e}, \"layer_sj_min_by_type\": {{\"hex\": {:e}, \"prism\": {:e}, \"pyramid\": {:e}}}, \"n_layer_sj_below_0p1\": {}, \"n_layer_sj_below_0p2\": {}, \"n_layer_nonpositive\": {}, \"nonpositive_poly\": {}, \"first_cell_height\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"max_rel_dev_from_dy0\": {:e}}}, \"columns_clamped\": {}, \"growth_used\": [{:.6}, {:.6}], \"column_height\": [{:e}, {:e}], \"stack_err_max\": {:e}, \"column_crossings\": {}, \"orient_mismatch\": {}, \"layer_nonmanifold\": {}, \"columns_mode\": \"{}\", \"n_cols\": {}, \"n_fallback_cols\": {}, \"n_curved_cols\": {}, \"n_straight_merged_cols\": {}, \"path_ratio_max\": {:.4}, \"first_dist\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"merged_min\": {:e}, \"merged_max\": {:e}, \"n_off_10pct\": {}, \"n_off_10pct_merged\": {}}}, \"laplace\": {}, \"smooth_moves\": {}, \"bad_cells\": [{}], \"n_bad_pyr\": {}, \"pass0_nonpositive\": {}, \"prepolish_nonpositive\": {}, \"features\": {}, \"feat_corner_cols\": {}, \"feat_curve_cols\": {}, \"edge_cols\": {}, \"edge_nodes\": {}, \"edge_violations\": {}, \"edge_bad_patterns\": {}, \"edge_cross_moves\": {}, \"cont_cols\": {}, \"zip_pairs\": {}, \"zip_levels\": {:?}, \"fold\": [{}, {}, {}], \"t_layers\": {:.3}}}",
+            self.layers, self.dy0, self.growth, self.snap, self.repair_sj, self.repair_rounds, self.repair_merges, self.columns, self.hex, self.prism, self.pyramid, self.poly, self.wall_faces, self.wall_tris, self.wall_nodes, self.merged_wall_nodes, self.shell_quads, self.degenerate_quads, self.sj_min, sj_min_hex, sj_min_prism, sj_min_pyramid, self.n_below_0p1, self.n_below_0p2, self.n_nonpositive, self.nonpositive_poly, self.first_min, self.first_median, self.first_max, self.first_rel_dev_max, self.columns_clamped, self.growth_min, self.growth_max, self.height_min, self.height_max, self.stack_err_max, self.column_crossings, self.orient_mismatch, self.nonmanifold, if self.harmonic { "harmonic" } else { "nearest" }, self.columns, self.n_fallback_cols, self.n_curved_cols, self.n_straight_merged_cols, self.path_ratio_max, fin(self.first_dist_min), fin(self.first_dist_median), fin(self.first_dist_max), fin(self.first_dist_merged_min), fin(self.first_dist_merged_max), self.first_dist_off10, self.first_dist_off10_merged, self.laplace.as_ref().map_or("null".to_string(), |h| h.json()), self.smooth_moves, self.bad_cells.iter().map(|(w, k, sj)| format!("[{:.4}, {:.4}, {:.4}, {}, {:.3}]", w[0], w[1], w[2], k, sj)).collect::<Vec<_>>().join(", "), self.n_bad_pyr, self.pass0_nonpos, self.prepolish_nonpos, self.feat.json(), self.feat_corner_cols, self.feat_curve_cols, self.edge_cols, self.edge_node_count, self.edge_violations, self.edge_bad_patterns, self.edge_cross_moves, self.cont_cols, self.zip_pairs, self.zip_levels, self.folded_before, self.fold_merges, self.folded_after, self.t_layers
         )
         .replace("NaN", "null")
         .replacen('{', &format!("{{\"band\": {{\"polys\": {}, \"cells\": {}, \"nonpositive\": {}, \"station_cols\": {}}}, ", self.band_polys, self.band_cells, self.band_nonpos, self.station_cols), 1)
@@ -1142,7 +1146,8 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
     let t0 = Instant::now();
     let nv = hc.shell.pts.len();
     let mut ef = vec![false; nv];
-    let (mut b, mut en) = build_rounds(hc, tris, opt, &ef);
+    let (mut b, mut en) = build_rounds(hc, tris, opt, &ef, false);
+    let mut ef_b = ef.clone();
     if std::env::var_os("MANTLE_NO_EDGE_RELEASE").is_none() {
         for _ in 0..2 {
             if b.stats.n_nonpositive == 0 {
@@ -1156,13 +1161,25 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
             if !changed {
                 break;
             }
-            let (c, en2) = build_rounds(hc, tris, opt, &ef);
+            let (c, en2) = build_rounds(hc, tris, opt, &ef, false);
             if mesh_key(&c.stats) < mesh_key(&b.stats) {
                 b = c;
                 en = en2;
+                ef_b = ef.clone();
             } else {
                 break;
             }
+        }
+    }
+    // Fold fixup, last: wall faces folded against their shell quad get wall-node merges (`fold_absorbs`) in a rerun of the repair rounds on the
+    // chosen edge-node layout, kept only if the polished result is better. Deciding the edge release with the merges in place changed that
+    // decision (wing2 y+1: 0 -> 5 inverted cells). A/B: MANTLE_NO_FOLD_FIX.
+    let nf = fold_absorbs(&hc.shell, &b, opt.n.max(1)).0;
+    (b.stats.folded_before, b.stats.fold_merges, b.stats.folded_after) = (nf, 0, nf);
+    if nf > 0 && std::env::var_os("MANTLE_NO_FOLD_FIX").is_none() {
+        let (c, _) = build_rounds(hc, tris, opt, &ef_b, true);
+        if mesh_key(&c.stats) < mesh_key(&b.stats) {
+            b = c;
         }
     }
     b.stats.t_layers = t0.elapsed().as_secs_f64();
@@ -1170,7 +1187,7 @@ fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
 }
 
 /// The repair rounds of one layer build with the edge-node columns `ef` released; returns the mesh and the edge-node columns to release next.
-fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> (LayerMesh, Vec<u32>) {
+fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool], fold: bool) -> (LayerMesh, Vec<u32>) {
     let t0 = Instant::now();
     let bvh = Bvh::new(tris);
     let harmonic = opt.columns == Columns::Harmonic;
@@ -1202,7 +1219,7 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> 
     let mut best_state: (usize, Vec<bool>, Vec<bool>) = (0, Vec::new(), Vec::new());
     let mut pass0 = 0;
     loop {
-        let (mut lm, pairs, badc, bad_en) = build_pass(hc, &bvh, opt, &forced, &fs, ef, &traces, &feat, false);
+        let (mut lm, pairs, badc, bad_en) = build_pass(hc, &bvh, opt, &forced, &[], &fs, ef, &traces, &feat, false);
         lm.stats.repair_rounds = rounds;
         lm.stats.repair_merges = forced.len();
         if rounds == 0 {
@@ -1224,12 +1241,13 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> 
             let mut b = best.unwrap();
             // manifold fixup: the repair rounds trade quality against holes; if the best round still has faces covered by three cells (orphans), keep merging wall
             // nodes of exactly those quads (no quality-driven merges, which would create new overlaps elsewhere) until none is left
+            let mut b_flen = best_state.0;
             if b.stats.nonmanifold > 0 {
                 let mut fz = forced[..best_state.0].to_vec();
                 let mut o2 = opt.clone();
                 o2.repair_sj = 0.0;
                 for _ in 0..60 {
-                    let (lm, pairs, _, en_fix) = build_pass(hc, &bvh, &o2, &fz, &best_state.1, &best_state.2, &traces, &feat, false);
+                    let (lm, pairs, _, en_fix) = build_pass(hc, &bvh, &o2, &fz, &[], &best_state.1, &best_state.2, &traces, &feat, false);
                     let done = lm.stats.nonmanifold == 0;
                     let stuck = pairs.is_empty();
                     if done || mesh_key(&lm.stats) < mesh_key(&b.stats) {
@@ -1238,6 +1256,7 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> 
                         lm.stats.repair_merges = fz.len();
                         // earlier rounds' candidates index prefixes of the old `forced`: replace them all by the repaired state
                         forced = fz.clone();
+                        b_flen = forced.len();
                         cands.clear();
                         cands.push((mesh_key(&lm.stats), forced.len(), best_state.1.clone(), best_state.2.clone()));
                         b = lm;
@@ -1249,6 +1268,40 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> 
                     fz.extend(pairs);
                 }
             }
+            // Fold fixup. A wall face folded against its shell quad (a fan bridging two close edges, a sliver between a large trailing-edge fan and
+            // the next feet) makes its first cell invalid whatever happens above it. The folded face's cluster is absorbed by a neighbouring wall
+            // node (`fold_absorbs`), which keeps its position; kept while the mesh improves by `mesh_key`. A/B: MANTLE_NO_FOLD_FIX.
+            let mut absorbs: Vec<(u32, u32)> = Vec::new();
+            if fold {
+                for it in 0..6 {
+                    let (nf, new) = fold_absorbs(&hc.shell, &b, opt.n.max(1));
+                    if it == 0 {
+                        b.stats.folded_before = nf;
+                    }
+                    b.stats.folded_after = nf;
+                    if new.is_empty() {
+                        break;
+                    }
+                    let mut ab2 = absorbs.clone();
+                    ab2.extend(new);
+                    let (lm, _, _, en2) = build_pass(hc, &bvh, opt, &forced[..b_flen], &ab2, &best_state.1, &best_state.2, &traces, &feat, false);
+                    if mesh_key(&lm.stats) < mesh_key(&b.stats) {
+                        let (fb, r, m) = (b.stats.folded_before, b.stats.repair_rounds, b.stats.repair_merges);
+                        b = lm;
+                        (b.stats.folded_before, b.stats.repair_rounds, b.stats.repair_merges) = (fb, r, m);
+                        b.stats.folded_after = fold_absorbs(&hc.shell, &b, opt.n.max(1)).0;
+                        best_en = en2;
+                        absorbs = ab2;
+                        // no new candidate: b's state (forced prefix, fs, ef) is already in `cands`, and the polish below runs the top
+                        // candidates with and without the fold merges (a duplicate would push the runner-ups out of the polished set)
+                    } else {
+                        break;
+                    }
+                }
+            }
+            b.stats.fold_merges = absorbs.len();
+            let mut fold_stats = (b.stats.folded_before, b.stats.fold_merges, b.stats.folded_after);
+            let absorb: &[(u32, u32)] = &absorbs;
             let prepolish = b.stats.n_nonpositive;
             // final polish (Laplacian smoothing + untangling) of the best few rounds; rounds are compared before polishing, which they
             // respond to very differently, so a runner-up can end up better
@@ -1258,25 +1311,31 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> 
                 let mut top: Option<(LayerMesh, Vec<(u32, u32)>, Vec<u32>)> = None;
                 let ncand = if b.stats.n_nonpositive + b.stats.n_bad_pyr > 0 { 3 } else { 1 };
                 // the candidates are independent: polish them concurrently
-                let results: Vec<(LayerMesh, Vec<(u32, u32)>, Vec<u32>)> = std::thread::scope(|sc| {
-                    let hs: Vec<_> = cands
+                let jobs: Vec<(&(_, usize, Vec<bool>, Vec<bool>), bool)> = cands.iter().take(ncand).map(|c| (c, true)).collect();
+                let results: Vec<(LayerMesh, Vec<(u32, u32)>, Vec<u32>, bool)> = std::thread::scope(|sc| {
+                    let hs: Vec<_> = jobs
                         .iter()
-                        .take(ncand)
-                        .map(|c| {
+                        .map(|&(c, with)| {
                             let (bvh, traces, forced, feat) = (&bvh, &traces, &forced, &feat);
                             sc.spawn(move || {
                                 let fz = forced[..c.1].to_vec();
-                                let (lm2, _, _, en2) = build_pass(hc, bvh, opt, &fz, &c.2, &c.3, traces, feat, true);
-                                (lm2, fz, en2)
+                                let ab: &[(u32, u32)] = if with { absorb } else { &[] };
+                                let (lm2, _, _, en2) = build_pass(hc, bvh, opt, &fz, ab, &c.2, &c.3, traces, feat, true);
+                                (lm2, fz, en2, with)
                             })
                         })
                         .collect();
                     hs.into_iter().map(|h| h.join().unwrap()).collect()
                 });
-                for (lm2, fz, en2) in results {
+                let mut top_with = true;
+                for (lm2, fz, en2, with) in results {
                     if top.as_ref().is_none_or(|t| key(&lm2) < key(&t.0)) {
                         top = Some((lm2, fz, en2));
+                        top_with = with;
                     }
+                }
+                if !top_with {
+                    fold_stats = (fold_stats.0, 0, fold_stats.0);
                 }
                 if let Some(t) = top {
                     let (r, m) = (b.stats.repair_rounds, t.1.len());
@@ -1286,6 +1345,7 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> 
                     b.stats.repair_merges = m;
                 }
             }
+            (b.stats.folded_before, b.stats.fold_merges, b.stats.folded_after) = fold_stats;
             b.stats.pass0_nonpos = pass0;
             b.stats.prepolish_nonpos = prepolish;
             b.stats.feat = feat.stats.clone();
@@ -1299,6 +1359,107 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool]) -> 
         }
         rounds += 1;
     }
+}
+
+/// Folded wall faces of a layer mesh and the merges that unfold them. A shell quad is folded when its wall polygon (at least three distinct
+/// wall nodes) faces against the shell quad. For each, every ordered pair of its columns on different wall nodes is a candidate: all columns
+/// of the first node move onto the second node, which keeps its position. A candidate is valid when every wall face it touches is then either
+/// degenerate (at most two distinct nodes: a wedge or pyramid stack) or oriented with its shell quad (cosine > 0.1), and the node moves at most
+/// one mean shell edge. The valid candidate moving the fewest columns the shortest distance is kept (greedy, in quad order). Returns the
+/// number of folded quads and the merges as (absorbed column, keeper column).
+/// A wall quad whose corners may share wall nodes is a simple loop after dropping repeated neighbours: equal nodes only at adjacent corners
+/// (a a b c, a a b b, a a a a). Equal opposite corners (a b a c) make a bowtie face, which no cell type or SU2 element can hold.
+fn simple_loop(ids: [u32; 4]) -> bool {
+    let mut v: Vec<u32> = Vec::new();
+    for t in 0..4 {
+        if ids[t] != ids[(t + 3) % 4] {
+            v.push(ids[t]);
+        }
+    }
+    if v.is_empty() {
+        return true;
+    }
+    let mut w = v.clone();
+    w.sort_unstable();
+    w.dedup();
+    w.len() == v.len()
+}
+
+fn fold_absorbs(sh: &crate::hexcore::ShellQuads, lm: &LayerMesh, n: usize) -> (usize, Vec<(u32, u32)>) {
+    let nv = sh.pts.len();
+    let p = &lm.mesh.points;
+    let mut cur: Vec<u32> = (0..nv).map(|i| lm.nodes[i * (n + 1)]).collect();
+    if cur.iter().any(|&k| k == NONE) {
+        return (0, Vec::new());
+    }
+    let mut vq: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for (qi, q) in sh.quads.iter().enumerate() {
+        for &v in q {
+            vq[v as usize].push(qi as u32);
+        }
+    }
+    let mut cl: Map<u32, Vec<u32>> = Map::default();
+    for i in 0..nv {
+        cl.entry(cur[i]).or_default().push(i as u32);
+    }
+    let cos_q = |ids: [u32; 4], q: &[u32; 4]| -> Option<f64> {
+        let mut d = ids.to_vec();
+        d.sort_unstable();
+        d.dedup();
+        if d.len() < 3 {
+            return None;
+        }
+        let w: Vec<V3> = ids.iter().map(|&k| p[k as usize]).collect();
+        let s: Vec<V3> = q.iter().map(|&v| sh.pts[v as usize]).collect();
+        let nw = cross(sub(w[2], w[0]), sub(w[3], w[1]));
+        let ns = cross(sub(s[2], s[0]), sub(s[3], s[1]));
+        Some(dot(nw, ns) / (norm(nw) * norm(ns)).max(1e-300))
+    };
+    let folded: Vec<usize> = (0..sh.quads.len()).filter(|&qi| cos_q(sh.quads[qi].map(|v| cur[v as usize]), &sh.quads[qi]).is_some_and(|c| c < 0.0)).collect();
+    let mut out = Vec::new();
+    for &qi in &folded {
+        let q = sh.quads[qi];
+        if cos_q(q.map(|v| cur[v as usize]), &q).is_none_or(|c| c >= 0.0) {
+            continue;
+        }
+        let elen = (0..4).map(|t| norm(sub(sh.pts[q[t] as usize], sh.pts[q[(t + 1) % 4] as usize]))).sum::<f64>() / 4.0;
+        let mut best: Option<(f64, usize, usize)> = None;
+        for a in 0..4 {
+            for b in 0..4 {
+                let (na, nb) = (cur[q[a] as usize], cur[q[b] as usize]);
+                if na == nb {
+                    continue;
+                }
+                let dist = norm(sub(p[na as usize], p[nb as usize]));
+                if dist > elen {
+                    continue;
+                }
+                let movers = &cl[&na];
+                let mut seen: Vec<u32> = movers.iter().flat_map(|&i| vq[i as usize].iter().copied()).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                let ok = seen.iter().all(|&qj| {
+                    let qq = sh.quads[qj as usize];
+                    let ids = qq.map(|v| if cur[v as usize] == na { nb } else { cur[v as usize] });
+                    simple_loop(ids) && cos_q(ids, &qq).is_none_or(|c| c > 0.1)
+                });
+                let cost = movers.len() as f64 * dist;
+                if ok && best.is_none_or(|x| cost < x.0) {
+                    best = Some((cost, a, b));
+                }
+            }
+        }
+        if let Some((_, a, b)) = best {
+            let (na, nb) = (cur[q[a] as usize], cur[q[b] as usize]);
+            let movers = cl.remove(&na).unwrap_or_default();
+            for &i in &movers {
+                cur[i as usize] = nb;
+            }
+            cl.entry(nb).or_default().extend(movers);
+            out.push((q[a], q[b]));
+        }
+    }
+    (folded.len(), out)
 }
 
 /// Feature snapping. A shell edge whose two feet are much further apart than the edge is long straddles the medial axis of the wall (the feet
@@ -2114,7 +2275,7 @@ const FAN_BEND: f64 = 0.3;
 /// `ef`: columns released from the curve nodes of `edge_nodes` (their fan produced an invalid cell in an earlier round; they keep their
 /// proximity foot). Returns the mesh, the wall-node pairs to merge, the curved columns of invalid cells and the edge-node columns to release:
 /// every column of a curve node that a column of an invalid cell sits on.
-fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)], fs: &[bool], ef: &[bool], traces: &[TraceOut], feat: &Features, polish: bool) -> (LayerMesh, Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
+fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)], absorb: &[(u32, u32)], fs: &[bool], ef: &[bool], traces: &[TraceOut], feat: &Features, polish: bool) -> (LayerMesh, Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
     let t0 = Instant::now();
     let mut bad_pairs: Vec<(u32, u32)> = Vec::new();
     let (mut fb_ok, mut fb_bad) = (0usize, 0usize);
@@ -2345,6 +2506,40 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
             }
         }
     }
+    // fold fixup merges (`fold_absorbs`): every column of the absorbed cluster takes the keeper cluster's wall node, which keeps its position
+    // (a plain merge would move the node of a large fan to the new centroid and drag all its columns along)
+    if !absorb.is_empty() {
+        let nc = wnodes.len();
+        let mut to: Vec<u32> = (0..nc as u32).collect();
+        let root = |to: &[u32], mut x: u32| {
+            while to[x as usize] != x {
+                x = to[x as usize];
+            }
+            x
+        };
+        for &(a, k) in absorb {
+            let (ra, rk) = (root(&to, wid[a as usize]), root(&to, wid[k as usize]));
+            if ra != rk {
+                to[ra as usize] = rk;
+            }
+        }
+        let mut newid = vec![u32::MAX; nc];
+        let mut nwn: Vec<V3> = Vec::new();
+        for c in 0..nc as u32 {
+            let r = root(&to, c) as usize;
+            if newid[r] == u32::MAX {
+                newid[r] = nwn.len() as u32;
+                nwn.push(wnodes[r]);
+            }
+        }
+        let mut nmem: Vec<Vec<u32>> = vec![Vec::new(); nwn.len()];
+        for i in 0..nv {
+            wid[i] = newid[root(&to, wid[i]) as usize];
+            nmem[wid[i] as usize].push(i as u32);
+        }
+        wnodes = nwn;
+        members = nmem;
+    }
     for i in 0..nv {
         cols[i].w = wnodes[wid[i] as usize];
     }
@@ -2361,7 +2556,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     // merged clusters of up to 2 columns (noise merges on smooth walls) follow the field with a sheared streamline; larger ones (convex fans) are straight spokes
     let cs_max: usize = 2;
     let mut cl_forced = vec![false; members.len()];
-    for &(a, _) in forced {
+    for &(a, _) in forced.iter().chain(absorb) {
         cl_forced[wid[a as usize] as usize] = true;
     }
     // Phong mode: a traced column without a Phong foot ends in the normal gap of a sharp convex edge; its streamline approaches the edge along the
@@ -2608,6 +2803,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     let mut kinds: Vec<Kind> = Vec::with_capacity(nq * n);
     let mut cell_layer: Vec<u8> = Vec::with_capacity(nq * n);
     let mut bad_q = vec![false; nq];
+    let mut bowtie = 0usize;
     let (mut sjm, mut sjh, mut sjp, mut sjy) = (f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY);
     for (qi, q) in sh.quads.iter().enumerate() {
         let qv = [q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize];
@@ -2642,6 +2838,19 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
                         st.wall_tris += 1;
                     }
                     st.wall_faces += 1;
+                }
+                // a face visiting one node twice (bowtie a b c b: equal wall nodes at opposite corners, e.g. edge-node bins assigned out of order
+                // along a curve) has zero area and no valid cell or SU2 element (junction y+1 SU2 crash); counted as a topology defect, so the
+                // manifold fixup merges the quad's wall nodes and `mesh_key` ranks such layouts last
+                if (0..v.len()).any(|a| (a + 1..v.len()).any(|b| v[a] == v[b])) {
+                    bowtie += 1;
+                    for t in 0..4 {
+                        let (a, b) = (qv[t], qv[(t + 1) % 4]);
+                        let p = (a.min(b) as u32, a.max(b) as u32);
+                        if wid[a] != wid[b] && !forced.contains(&p) && !bad_pairs.contains(&p) {
+                            bad_pairs.push(p);
+                        }
+                    }
                 }
                 let nm0 = fb.nonmanifold;
                 fl.push(fb.add(&v, ci, patch));
@@ -2849,7 +3058,7 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     st.sj_min_prism = sjp;
     st.sj_min_pyramid = sjy;
     st.orient_mismatch = fb.mismatch;
-    st.nonmanifold = fb.nonmanifold;
+    st.nonmanifold = fb.nonmanifold + bowtie;
     let mut mesh = CutMesh { points: pts, faces: fb.faces, cells, stats: Default::default(), patch_name: "wall", native };
     mesh.stats = base.stats.clone();
     mesh.stats.hex_cells = base.stats.hex_cells + st.hex;
@@ -2953,6 +3162,33 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
     let nodes: Vec<u32> = (0..nv).flat_map(|i| (0..=n).map(move |k| (i, k))).map(|(i, k)| node(i, k)).collect();
     bad_cols.sort_unstable();
     bad_cols.dedup();
+    // Debug dump (MANTLE_DBG_COLS="x,y,z,r,path"): the columns and quads of this pass within r of a point, one JSON line each, to path.<pass>
+    if let Some(spec) = std::env::var_os("MANTLE_DBG_COLS") {
+        static PASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let k = PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let s = spec.to_string_lossy().to_string();
+        let f: Vec<&str> = s.splitn(5, ',').collect();
+        if let (Some(c), Some(r), Some(path)) = (f.get(..3).and_then(|v| v.iter().map(|x| x.parse::<f64>().ok()).collect::<Option<Vec<f64>>>()), f.get(3).and_then(|x| x.parse::<f64>().ok()), f.get(4)) {
+            let c = [c[0], c[1], c[2]];
+            let near = |p: V3| norm(sub(p, c)) <= r;
+            let mut out = String::new();
+            for i in 0..nv {
+                if near(sh.pts[i]) || near(cols[i].w) {
+                    let w = wnodes[wid[i] as usize];
+                    out += &format!(
+                        "{{\"col\": {i}, \"v\": {:?}, \"w\": {:?}, \"wid\": {}, \"csize\": {}, \"curved\": {}, \"edge\": {}, \"curve\": {}, \"fixed\": {}, \"forced\": {}, \"n1\": {:?}}}\n",
+                        sh.pts[i], w, wid[i], csize[wid[i] as usize], curved[i], eid[i] != NONE, if en_curve[i] == NONE { -1 } else { en_curve[i] as i64 }, fixed[i], cl_forced[wid[i] as usize], mesh.points[node(i, 1) as usize]
+                    );
+                }
+            }
+            for (qi, q) in sh.quads.iter().enumerate() {
+                if q.iter().any(|&i| near(sh.pts[i as usize])) {
+                    out += &format!("{{\"quad\": {qi}, \"v\": {:?}, \"bad\": {}}}\n", q, bad_q[qi]);
+                }
+            }
+            let _ = std::fs::write(format!("{path}.{k}"), out);
+        }
+    }
     // Experimental `predict-invalid`: a priori validity of the straight-spoke stack of every shell quad. Spokes x_i(t) = w_i + t d_i,
     // d_i = shell vertex - foot; corner Jacobian at corner a: det(x_b(t) - x_a(t), x_d(t) - x_a(t), d_a), quadratic in t; sampled on (0, 1].
     // Compared with the quads that actually hold an invalid cell in this pass (precision / recall of the prediction).
@@ -3294,8 +3530,11 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
     };
     let quad_min = |pts: &[V3], qi: usize| (0..n).map(|k| cell_sj(pts, qi, k)).fold(f64::INFINITY, f64::min);
     let mut active = vec![false; nv];
+    // Experimental `sweep-invalid`: start the sweeps only around invalid cells (at y+ = 1 most quads below 0.15 are thin, sheared but valid cells
+    // that the sweeps tilt further)
+    let act_thr = crate::exp::param("sweep-invalid", 1e-3).unwrap_or(0.15);
     for (qi, q) in sh.quads.iter().enumerate() {
-        if quad_min(pts, qi) < 0.15 {
+        if quad_min(pts, qi) < act_thr {
             for &v in q {
                 active[v as usize] = true;
             }
@@ -3666,6 +3905,39 @@ mod tests {
             [p(0, 0, 1), p(0, 1, 1), p(1, 1, 1), p(1, 0, 1)],
         ];
         quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect()
+    }
+
+    /// One shell quad over a wall triangle folded against it (foot 2 on the wrong side of the line from foot 0 to foot 1): the fold fixup finds
+    /// it and proposes one merge that leaves a degenerate (unfoldable) wall face.
+    #[test]
+    fn fold_absorbs_unfolds_a_folded_fan_triangle() {
+        let sh = crate::hexcore::ShellQuads {
+            pts: vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
+            nrm: vec![[0.0, 0.0, 1.0]; 4],
+            wall: vec![[0.0; 3]; 4],
+            tri: vec![0; 4],
+            quads: vec![[0, 1, 2, 3]],
+            mesh_pid: Vec::new(),
+            mesh_face: Vec::new(),
+            polys: Vec::new(),
+            poly_faces: Vec::new(),
+            hang: Default::default(),
+            foot: Default::default(),
+        };
+        let mesh = CutMesh { points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, -0.3, 0.0]], faces: Vec::new(), cells: Vec::new(), stats: Default::default(), patch_name: "wall", native: Default::default() };
+        // one layer: nodes[i * 2] is the wall node of column i (columns 0 and 3 share wall node 0)
+        let lm = LayerMesh { mesh, stats: LayerStats::default(), nodes: vec![0, 9, 1, 9, 2, 9, 0, 9], cell_layer: Vec::new() };
+        let (nf, ab) = fold_absorbs(&sh, &lm, 1);
+        assert_eq!(nf, 1);
+        assert_eq!(ab.len(), 1);
+        let wn = |i: u32| lm.nodes[i as usize * 2];
+        assert_ne!(wn(ab[0].0), wn(ab[0].1));
+        assert!(simple_loop([1, 1, 2, 3]) && simple_loop([1, 1, 2, 2]) && simple_loop([5, 5, 5, 5]) && simple_loop([1, 2, 3, 4]));
+        assert!(!simple_loop([1, 2, 1, 3]) && !simple_loop([1, 2, 1, 2]));
+        // the same triangle oriented with the shell quad is left alone
+        let mut lm2 = lm;
+        lm2.mesh.points[2] = [0.5, 0.3, 0.0];
+        assert_eq!(fold_absorbs(&sh, &lm2, 1), (0, Vec::new()));
     }
 
     fn check_closed(m: &CutMesh) {
