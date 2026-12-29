@@ -233,6 +233,8 @@ pub struct LayerStats {
     pub orient_mismatch: usize,
     pub nonmanifold: usize,
     pub t_layers: f64,
+    /// phase-0 profile of the layer stage (JSON object, see `prof`)
+    pub prof: String,
     pub harmonic: bool,
     /// columns whose harmonic trace failed (straight nearest-point column used instead; harmonic mode only)
     pub n_fallback_cols: usize,
@@ -270,8 +272,8 @@ impl LayerStats {
         let fin = |x: f64| if x.is_finite() { x } else { f64::NAN };
         let (sj_min_hex, sj_min_prism, sj_min_pyramid) = (fin(self.sj_min_hex), fin(self.sj_min_prism), fin(self.sj_min_pyramid));
         format!(
-            "{{\"layers\": {}, \"dy0\": {:e}, \"growth\": {}, \"snap\": {}, \"repair_sj\": {}, \"repair_rounds\": {}, \"repair_merges\": {}, \"columns\": {}, \"layer_cells\": {{\"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"poly\": {}}}, \"wall_faces\": {}, \"wall_tris\": {}, \"wall_nodes\": {}, \"merged_wall_nodes\": {}, \"shell_quads\": {}, \"degenerate_quads\": {}, \"layer_sj_min\": {:e}, \"layer_sj_min_by_type\": {{\"hex\": {:e}, \"prism\": {:e}, \"pyramid\": {:e}}}, \"n_layer_sj_below_0p1\": {}, \"n_layer_sj_below_0p2\": {}, \"n_layer_nonpositive\": {}, \"nonpositive_poly\": {}, \"first_cell_height\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"max_rel_dev_from_dy0\": {:e}}}, \"columns_clamped\": {}, \"growth_used\": [{:.6}, {:.6}], \"column_height\": [{:e}, {:e}], \"stack_err_max\": {:e}, \"column_crossings\": {}, \"orient_mismatch\": {}, \"layer_nonmanifold\": {}, \"columns_mode\": \"{}\", \"n_cols\": {}, \"n_fallback_cols\": {}, \"n_curved_cols\": {}, \"n_straight_merged_cols\": {}, \"path_ratio_max\": {:.4}, \"first_dist\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"merged_min\": {:e}, \"merged_max\": {:e}, \"n_off_10pct\": {}, \"n_off_10pct_merged\": {}}}, \"laplace\": {}, \"smooth_moves\": {}, \"bad_cells\": [{}], \"n_bad_pyr\": {}, \"pass0_nonpositive\": {}, \"prepolish_nonpositive\": {}, \"features\": {}, \"feat_corner_cols\": {}, \"feat_curve_cols\": {}, \"edge_cols\": {}, \"edge_nodes\": {}, \"edge_violations\": {}, \"edge_bad_patterns\": {}, \"edge_cross_moves\": {}, \"cont_cols\": {}, \"zip_pairs\": {}, \"zip_levels\": {:?}, \"fold\": [{}, {}, {}], \"t_layers\": {:.3}}}",
-            self.layers, self.dy0, self.growth, self.snap, self.repair_sj, self.repair_rounds, self.repair_merges, self.columns, self.hex, self.prism, self.pyramid, self.poly, self.wall_faces, self.wall_tris, self.wall_nodes, self.merged_wall_nodes, self.shell_quads, self.degenerate_quads, self.sj_min, sj_min_hex, sj_min_prism, sj_min_pyramid, self.n_below_0p1, self.n_below_0p2, self.n_nonpositive, self.nonpositive_poly, self.first_min, self.first_median, self.first_max, self.first_rel_dev_max, self.columns_clamped, self.growth_min, self.growth_max, self.height_min, self.height_max, self.stack_err_max, self.column_crossings, self.orient_mismatch, self.nonmanifold, if self.harmonic { "harmonic" } else { "nearest" }, self.columns, self.n_fallback_cols, self.n_curved_cols, self.n_straight_merged_cols, self.path_ratio_max, fin(self.first_dist_min), fin(self.first_dist_median), fin(self.first_dist_max), fin(self.first_dist_merged_min), fin(self.first_dist_merged_max), self.first_dist_off10, self.first_dist_off10_merged, self.laplace.as_ref().map_or("null".to_string(), |h| h.json()), self.smooth_moves, self.bad_cells.iter().map(|(w, k, sj)| format!("[{:.4}, {:.4}, {:.4}, {}, {:.3}]", w[0], w[1], w[2], k, sj)).collect::<Vec<_>>().join(", "), self.n_bad_pyr, self.pass0_nonpos, self.prepolish_nonpos, self.feat.json(), self.feat_corner_cols, self.feat_curve_cols, self.edge_cols, self.edge_node_count, self.edge_violations, self.edge_bad_patterns, self.edge_cross_moves, self.cont_cols, self.zip_pairs, self.zip_levels, self.folded_before, self.fold_merges, self.folded_after, self.t_layers
+            "{{\"layers\": {}, \"dy0\": {:e}, \"growth\": {}, \"snap\": {}, \"repair_sj\": {}, \"repair_rounds\": {}, \"repair_merges\": {}, \"columns\": {}, \"layer_cells\": {{\"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"poly\": {}}}, \"wall_faces\": {}, \"wall_tris\": {}, \"wall_nodes\": {}, \"merged_wall_nodes\": {}, \"shell_quads\": {}, \"degenerate_quads\": {}, \"layer_sj_min\": {:e}, \"layer_sj_min_by_type\": {{\"hex\": {:e}, \"prism\": {:e}, \"pyramid\": {:e}}}, \"n_layer_sj_below_0p1\": {}, \"n_layer_sj_below_0p2\": {}, \"n_layer_nonpositive\": {}, \"nonpositive_poly\": {}, \"first_cell_height\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"max_rel_dev_from_dy0\": {:e}}}, \"columns_clamped\": {}, \"growth_used\": [{:.6}, {:.6}], \"column_height\": [{:e}, {:e}], \"stack_err_max\": {:e}, \"column_crossings\": {}, \"orient_mismatch\": {}, \"layer_nonmanifold\": {}, \"columns_mode\": \"{}\", \"n_cols\": {}, \"n_fallback_cols\": {}, \"n_curved_cols\": {}, \"n_straight_merged_cols\": {}, \"path_ratio_max\": {:.4}, \"first_dist\": {{\"min\": {:e}, \"median\": {:e}, \"max\": {:e}, \"merged_min\": {:e}, \"merged_max\": {:e}, \"n_off_10pct\": {}, \"n_off_10pct_merged\": {}}}, \"laplace\": {}, \"smooth_moves\": {}, \"bad_cells\": [{}], \"n_bad_pyr\": {}, \"pass0_nonpositive\": {}, \"prepolish_nonpositive\": {}, \"features\": {}, \"feat_corner_cols\": {}, \"feat_curve_cols\": {}, \"edge_cols\": {}, \"edge_nodes\": {}, \"edge_violations\": {}, \"edge_bad_patterns\": {}, \"edge_cross_moves\": {}, \"cont_cols\": {}, \"zip_pairs\": {}, \"zip_levels\": {:?}, \"fold\": [{}, {}, {}], \"prof\": {}, \"t_layers\": {:.3}}}",
+            self.layers, self.dy0, self.growth, self.snap, self.repair_sj, self.repair_rounds, self.repair_merges, self.columns, self.hex, self.prism, self.pyramid, self.poly, self.wall_faces, self.wall_tris, self.wall_nodes, self.merged_wall_nodes, self.shell_quads, self.degenerate_quads, self.sj_min, sj_min_hex, sj_min_prism, sj_min_pyramid, self.n_below_0p1, self.n_below_0p2, self.n_nonpositive, self.nonpositive_poly, self.first_min, self.first_median, self.first_max, self.first_rel_dev_max, self.columns_clamped, self.growth_min, self.growth_max, self.height_min, self.height_max, self.stack_err_max, self.column_crossings, self.orient_mismatch, self.nonmanifold, if self.harmonic { "harmonic" } else { "nearest" }, self.columns, self.n_fallback_cols, self.n_curved_cols, self.n_straight_merged_cols, self.path_ratio_max, fin(self.first_dist_min), fin(self.first_dist_median), fin(self.first_dist_max), fin(self.first_dist_merged_min), fin(self.first_dist_merged_max), self.first_dist_off10, self.first_dist_off10_merged, self.laplace.as_ref().map_or("null".to_string(), |h| h.json()), self.smooth_moves, self.bad_cells.iter().map(|(w, k, sj)| format!("[{:.4}, {:.4}, {:.4}, {}, {:.3}]", w[0], w[1], w[2], k, sj)).collect::<Vec<_>>().join(", "), self.n_bad_pyr, self.pass0_nonpos, self.prepolish_nonpos, self.feat.json(), self.feat_corner_cols, self.feat_curve_cols, self.edge_cols, self.edge_node_count, self.edge_violations, self.edge_bad_patterns, self.edge_cross_moves, self.cont_cols, self.zip_pairs, self.zip_levels, self.folded_before, self.fold_merges, self.folded_after, if self.prof.is_empty() { "null" } else { &self.prof }, self.t_layers
         )
         .replace("NaN", "null")
         .replacen('{', &format!("{{\"band\": {{\"polys\": {}, \"cells\": {}, \"nonpositive\": {}, \"station_cols\": {}}}, ", self.band_polys, self.band_cells, self.band_nonpos, self.station_cols), 1)
@@ -545,32 +547,45 @@ pub struct Harmonic {
     pub stats: HarmStats,
 }
 
-/// `out = A p` for A = diag - (neighbour sum over the unknown links); returns p.out. Parallel over chunks.
-fn laplace_mv(nb: &[[u32; 6]], diag: &[f64], per: usize, p: &[f64], out: &mut [f64]) -> f64 {
-    std::thread::scope(|sc| {
+/// Block size of the `laplace_mv` reduction. Fixed, so the summation order (and the mesh) does not depend on the core count.
+const MV_BLOCK: usize = 8192;
+
+/// `out = A p` for A = diag - (neighbour sum over the unknown links); returns p.out. Parallel over contiguous groups of fixed-size blocks;
+/// the per-block partial sums are added in block order, so the result is the same for every thread count `nt`.
+fn laplace_mv(nb: &[[u32; 6]], diag: &[f64], nt: usize, p: &[f64], out: &mut [f64]) -> f64 {
+    let nblk = out.len().div_ceil(MV_BLOCK);
+    let per = nblk.div_ceil(nt.max(1)).max(1) * MV_BLOCK;
+    let parts: Vec<Vec<f64>> = std::thread::scope(|sc| {
         let hs: Vec<_> = out
             .chunks_mut(per)
             .enumerate()
             .map(|(c, o)| {
                 sc.spawn(move || {
-                    let (base, mut s) = (c * per, 0.0);
-                    for (t, ov) in o.iter_mut().enumerate() {
-                        let i = base + t;
-                        let mut a = diag[i] * p[i];
-                        for &j in &nb[i] {
-                            if j != u32::MAX {
-                                a -= p[j as usize];
+                    let base = c * per;
+                    o.chunks_mut(MV_BLOCK)
+                        .enumerate()
+                        .map(|(b, ob)| {
+                            let (b0, mut s) = (base + b * MV_BLOCK, 0.0);
+                            for (t, ov) in ob.iter_mut().enumerate() {
+                                let i = b0 + t;
+                                let mut a = diag[i] * p[i];
+                                for &j in &nb[i] {
+                                    if j != u32::MAX {
+                                        a -= p[j as usize];
+                                    }
+                                }
+                                *ov = a;
+                                s += p[i] * a;
                             }
-                        }
-                        *ov = a;
-                        s += p[i] * a;
-                    }
-                    s
+                            s
+                        })
+                        .collect()
                 })
             })
             .collect();
-        hs.into_iter().map(|h| h.join().unwrap()).sum()
-    })
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    parts.into_iter().flatten().fold(0.0, |a, b| a + b)
 }
 
 /// Jacobi-preconditioned CG for A x = b (A as in `laplace_mv`); returns (x, iterations, relative residual).
@@ -580,11 +595,10 @@ pub fn pcg(nb: &[[u32; 6]], diag: &[f64], b: &[f64], x0: f64, tol: f64, max_it: 
         return (Vec::new(), 0, 0.0);
     }
     let nt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let per = n.div_ceil(nt).max(1);
     let dotp = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
     let mut x = vec![x0; n];
     let mut ap = vec![0.0; n];
-    laplace_mv(nb, diag, per, &x, &mut ap);
+    laplace_mv(nb, diag, nt, &x, &mut ap);
     let mut r: Vec<f64> = b.iter().zip(&ap).map(|(b, a)| b - a).collect();
     let bn = dotp(b, b).sqrt().max(1e-300);
     // Jacobi preconditioner
@@ -593,7 +607,7 @@ pub fn pcg(nb: &[[u32; 6]], diag: &[f64], b: &[f64], x0: f64, tol: f64, max_it: 
     let mut rz = dotp(&r, &z);
     let (mut it, mut rel) = (0, dotp(&r, &r).sqrt() / bn);
     while rel > tol && it < max_it {
-        let pap = laplace_mv(nb, diag, per, &p, &mut ap);
+        let pap = laplace_mv(nb, diag, nt, &p, &mut ap);
         let alpha = rz / pap;
         for i in 0..n {
             x[i] += alpha * p[i];
@@ -1125,70 +1139,70 @@ fn mesh_key(st: &LayerStats) -> (usize, usize, usize, f64) {
 
 /// Build the boundary-layer mesh on top of a hex-core mesh. `hc.shell` must carry the mesh ids (`mesh_pid`, `mesh_face`).
 /// Degenerate layer-0 cells are repaired by merging wall nodes (`LayerOptions::repair_sj`), see there.
-pub fn build(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
-    // Phong feet: away from defects the columns are valid by construction, and the quality-driven column merges of the repair rounds can trade a
-    // few bad cells for many (fine sizing), while at colliding fans (thin trailing edges, feature corners) they are still what fixes them (coarse
-    // sizing). Both variants are built (manifold fixup only / with quality repairs) and the better one by `mesh_key` is kept: deterministic.
-    if opt.phong && opt.repair_sj > 0.0 {
-        let a = build_one(hc, tris, &LayerOptions { repair_sj: 0.0, ..opt.clone() });
-        let b = build_one(hc, tris, opt);
-        let pick_a = mesh_key(&a.stats) <= mesh_key(&b.stats);
-        return if pick_a { a } else { b };
+/// Wall-clock profile of the layer stage (phase-0 speed work). Sums over threads: the portfolio variants and the polish candidates run
+/// concurrently, so the sums can exceed the stage's wall time. Reported as `layers.prof` in the summary.
+mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+    pub static T_PREP: AtomicU64 = AtomicU64::new(0);
+    pub static T_ROUNDS: AtomicU64 = AtomicU64::new(0);
+    pub static N_ROUNDS: AtomicU64 = AtomicU64::new(0);
+    pub static T_PASS: AtomicU64 = AtomicU64::new(0);
+    pub static N_PASS: AtomicU64 = AtomicU64::new(0);
+    pub static T_REPAIR: AtomicU64 = AtomicU64::new(0);
+    pub static T_MANIFOLD: AtomicU64 = AtomicU64::new(0);
+    pub static T_FOLD: AtomicU64 = AtomicU64::new(0);
+    pub static T_POLISH: AtomicU64 = AtomicU64::new(0);
+    pub static T_SMOOTH: AtomicU64 = AtomicU64::new(0);
+    pub static T_LAP: AtomicU64 = AtomicU64::new(0);
+    pub static T_UNT: AtomicU64 = AtomicU64::new(0);
+    pub static N_EVAL: AtomicU64 = AtomicU64::new(0);
+    pub static N_SKIP: AtomicU64 = AtomicU64::new(0);
+    pub static T_UNT_SCAN: AtomicU64 = AtomicU64::new(0);
+    pub static N_UEVAL: AtomicU64 = AtomicU64::new(0);
+    pub static N_USKIP: AtomicU64 = AtomicU64::new(0);
+    pub static N_LSKIP: AtomicU64 = AtomicU64::new(0);
+    pub static N_ULEV: AtomicU64 = AtomicU64::new(0);
+    pub static N_USEARCH: AtomicU64 = AtomicU64::new(0);
+    pub static N_USEARCH_K1: AtomicU64 = AtomicU64::new(0);
+    pub static N_UFAIL: AtomicU64 = AtomicU64::new(0);
+    pub static N_UITER: AtomicU64 = AtomicU64::new(0);
+    pub static N_UCAND: AtomicU64 = AtomicU64::new(0);
+    pub static N_UTINY: AtomicU64 = AtomicU64::new(0);
+    pub static N_UROUNDS: AtomicU64 = AtomicU64::new(0);
+    pub static T_UPC_WALL: AtomicU64 = AtomicU64::new(0);
+    pub static T_UPC_BUSY: AtomicU64 = AtomicU64::new(0);
+    pub static T_UPC_MAXT: AtomicU64 = AtomicU64::new(0);
+    pub static T_UPC_SERIAL: AtomicU64 = AtomicU64::new(0);
+    const ALL: [(&str, &AtomicU64); 30] = [("unt_lev_skips", &N_LSKIP), ("unt_n_levels", &N_ULEV), ("unt_n_search", &N_USEARCH), ("unt_n_search_k1", &N_USEARCH_K1), ("unt_n_search_fail", &N_UFAIL), ("unt_n_iter", &N_UITER), ("unt_n_cand", &N_UCAND), ("unt_n_tiny_moves", &N_UTINY), ("unt_n_rounds", &N_UROUNDS), ("unt_pc_wall", &T_UPC_WALL), ("unt_pc_busy", &T_UPC_BUSY), ("unt_pc_maxthread", &T_UPC_MAXT), ("unt_pc_serial", &T_UPC_SERIAL), ("untangle_scan_sum", &T_UNT_SCAN), ("unt_col_evals", &N_UEVAL), ("unt_col_skips", &N_USKIP), ("lap_sum", &T_LAP), ("untangle_sum", &T_UNT), ("lap_col_evals", &N_EVAL), ("lap_col_skips", &N_SKIP), ("prep", &T_PREP), ("rounds_sum", &T_ROUNDS), ("rounds_calls", &N_ROUNDS), ("pass_sum", &T_PASS), ("passes", &N_PASS), ("repair_loop_sum", &T_REPAIR), ("manifold_sum", &T_MANIFOLD), ("fold_sum", &T_FOLD), ("polish_sum", &T_POLISH), ("smooth_sum", &T_SMOOTH)];
+    pub fn add(c: &AtomicU64, t: Instant) {
+        c.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
     }
-    build_one(hc, tris, opt)
-}
-
-/// Layer build with edge-node release: the repair rounds of `build_rounds` run first with every edge-node curve on; if invalid cells remain
-/// on edge-node fans, those curves (and the curves sharing a corner with them) fall back to proximity clustering and the repair rounds run
-/// again from scratch (the wall-node merges of the first run belong to the old layout). The better result by `mesh_key` is kept; at most
-/// two release steps. A/B: MANTLE_NO_EDGE_RELEASE.
-fn build_one(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
-    let t0 = Instant::now();
-    let nv = hc.shell.pts.len();
-    let mut ef = vec![false; nv];
-    let (mut b, mut en) = build_rounds(hc, tris, opt, &ef, false);
-    let mut ef_b = ef.clone();
-    if std::env::var_os("MANTLE_NO_EDGE_RELEASE").is_none() {
-        for _ in 0..2 {
-            if b.stats.n_nonpositive == 0 {
-                break;
-            }
-            let mut changed = false;
-            for &i in &en {
-                changed |= !ef[i as usize];
-                ef[i as usize] = true;
-            }
-            if !changed {
-                break;
-            }
-            let (c, en2) = build_rounds(hc, tris, opt, &ef, false);
-            if mesh_key(&c.stats) < mesh_key(&b.stats) {
-                b = c;
-                en = en2;
-                ef_b = ef.clone();
-            } else {
-                break;
-            }
+    pub fn inc(c: &AtomicU64) {
+        c.fetch_add(1, Relaxed);
+    }
+    pub fn reset() {
+        for (_, c) in ALL {
+            c.store(0, Relaxed);
         }
     }
-    // Fold fixup, last: wall faces folded against their shell quad get wall-node merges (`fold_absorbs`) in a rerun of the repair rounds on the
-    // chosen edge-node layout, kept only if the polished result is better. Deciding the edge release with the merges in place changed that
-    // decision (wing2 y+1: 0 -> 5 inverted cells). A/B: MANTLE_NO_FOLD_FIX.
-    let nf = fold_absorbs(&hc.shell, &b, opt.n.max(1)).0;
-    (b.stats.folded_before, b.stats.fold_merges, b.stats.folded_after) = (nf, 0, nf);
-    if nf > 0 && std::env::var_os("MANTLE_NO_FOLD_FIX").is_none() {
-        let (c, _) = build_rounds(hc, tris, opt, &ef_b, true);
-        if mesh_key(&c.stats) < mesh_key(&b.stats) {
-            b = c;
-        }
+    pub fn json() -> String {
+        let f = |k: &str, c: &AtomicU64| if k.starts_with("rounds_calls") || k == "passes" || k.starts_with("lap_col") || k.starts_with("unt_col") || k.starts_with("unt_lev") || k.starts_with("unt_n_") { format!("\"{}\": {}", k, c.load(Relaxed)) } else { format!("\"{}\": {:.2}", k, c.load(Relaxed) as f64 * 1e-9) };
+        format!("{{{}}}", ALL.iter().map(|(k, c)| f(k, c)).collect::<Vec<_>>().join(", "))
     }
-    b.stats.t_layers = t0.elapsed().as_secs_f64();
-    b
 }
 
-/// The repair rounds of one layer build with the edge-node columns `ef` released; returns the mesh and the edge-node columns to release next.
-fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool], fold: bool) -> (LayerMesh, Vec<u32>) {
-    let t0 = Instant::now();
+/// Inputs of the layer build that depend only on the shell, the surface and the options shared by every repair variant: computed once and
+/// reused by both portfolio variants and every edge-release / fold rebuild (they were recomputed per `build_rounds` call before).
+struct Prep {
+    bvh: Bvh,
+    traces: Vec<TraceOut>,
+    hstats: Option<HarmStats>,
+    feat: Features,
+}
+
+fn prep(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> Prep {
+    let t = Instant::now();
     let bvh = Bvh::new(tris);
     let harmonic = opt.columns == Columns::Harmonic;
     let (traces, hstats) = if harmonic {
@@ -1208,6 +1222,96 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool], fol
             feat.split_bends(d[d.len() / 2], 60.0);
         }
     }
+    prof::add(&prof::T_PREP, t);
+    Prep { bvh, traces, hstats, feat }
+}
+
+pub fn build(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
+    let t0 = Instant::now();
+    prof::reset();
+    let pre = prep(hc, tris, opt);
+    // Phong feet: away from defects the columns are valid by construction, and the quality-driven column merges of the repair rounds can trade a
+    // few bad cells for many (fine sizing), while at colliding fans (thin trailing edges, feature corners) they are still what fixes them (coarse
+    // sizing). Both variants are built (manifold fixup only / with quality repairs) and the better one by `mesh_key` is kept: deterministic.
+    // The variants are independent and run concurrently (MANTLE_SERIAL_PORTFOLIO=1: one after the other, half the peak memory).
+    let mut m = if opt.phong && opt.repair_sj > 0.0 {
+        let oa = LayerOptions { repair_sj: 0.0, ..opt.clone() };
+        let (a, b) = if std::env::var_os("MANTLE_SERIAL_PORTFOLIO").is_some() {
+            (build_one(hc, &oa, &pre), build_one(hc, opt, &pre))
+        } else {
+            std::thread::scope(|sc| {
+                let ha = sc.spawn(|| build_one(hc, &oa, &pre));
+                let b = build_one(hc, opt, &pre);
+                (ha.join().unwrap(), b)
+            })
+        };
+        let pick_a = mesh_key(&a.stats) <= mesh_key(&b.stats);
+        if pick_a {
+            a
+        } else {
+            b
+        }
+    } else {
+        build_one(hc, opt, &pre)
+    };
+    m.stats.t_layers = t0.elapsed().as_secs_f64();
+    m.stats.prof = prof::json();
+    m
+}
+
+/// Layer build with edge-node release: the repair rounds of `build_rounds` run first with every edge-node curve on; if invalid cells remain
+/// on edge-node fans, those curves (and the curves sharing a corner with them) fall back to proximity clustering and the repair rounds run
+/// again from scratch (the wall-node merges of the first run belong to the old layout). The better result by `mesh_key` is kept; at most
+/// two release steps. A/B: MANTLE_NO_EDGE_RELEASE.
+fn build_one(hc: &HexCore, opt: &LayerOptions, pre: &Prep) -> LayerMesh {
+    let nv = hc.shell.pts.len();
+    let mut ef = vec![false; nv];
+    let (mut b, mut en) = build_rounds(hc, opt, pre, &ef, false);
+    let mut ef_b = ef.clone();
+    if std::env::var_os("MANTLE_NO_EDGE_RELEASE").is_none() {
+        for _ in 0..2 {
+            if b.stats.n_nonpositive == 0 {
+                break;
+            }
+            let mut changed = false;
+            for &i in &en {
+                changed |= !ef[i as usize];
+                ef[i as usize] = true;
+            }
+            if !changed {
+                break;
+            }
+            let (c, en2) = build_rounds(hc, opt, pre, &ef, false);
+            if mesh_key(&c.stats) < mesh_key(&b.stats) {
+                b = c;
+                en = en2;
+                ef_b = ef.clone();
+            } else {
+                break;
+            }
+        }
+    }
+    // Fold fixup, last: wall faces folded against their shell quad get wall-node merges (`fold_absorbs`) in a rerun of the repair rounds on the
+    // chosen edge-node layout, kept only if the polished result is better. Deciding the edge release with the merges in place changed that
+    // decision (wing2 y+1: 0 -> 5 inverted cells). A/B: MANTLE_NO_FOLD_FIX.
+    let nf = fold_absorbs(&hc.shell, &b, opt.n.max(1)).0;
+    (b.stats.folded_before, b.stats.fold_merges, b.stats.folded_after) = (nf, 0, nf);
+    if nf > 0 && std::env::var_os("MANTLE_NO_FOLD_FIX").is_none() {
+        let (c, _) = build_rounds(hc, opt, pre, &ef_b, true);
+        if mesh_key(&c.stats) < mesh_key(&b.stats) {
+            b = c;
+        }
+    }
+    b
+}
+
+/// The repair rounds of one layer build with the edge-node columns `ef` released; returns the mesh and the edge-node columns to release next.
+fn build_rounds(hc: &HexCore, opt: &LayerOptions, pre: &Prep, ef: &[bool], fold: bool) -> (LayerMesh, Vec<u32>) {
+    let t0 = Instant::now();
+    prof::inc(&prof::N_ROUNDS);
+    let (bvh, traces, feat) = (&pre.bvh, &pre.traces, &pre.feat);
+    let hstats = pre.hstats.clone();
+    let t_rep = Instant::now();
     let mut forced: Vec<(u32, u32)> = Vec::new();
     // columns switched from their streamline to the straight chord to their wall node (repair of cells next to straight merged columns)
     let mut fs: Vec<bool> = vec![false; hc.shell.pts.len()];
@@ -1238,10 +1342,12 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool], fol
         }
         let newfs: Vec<u32> = badc.into_iter().filter(|&i| !fs[i as usize]).collect();
         if (pairs.is_empty() && newfs.is_empty()) || rounds >= 12 || stale >= 3 || opt.repair_sj <= 0.0 || best.as_ref().unwrap().stats.n_nonpositive == 0 && best.as_ref().unwrap().stats.sj_min >= opt.repair_sj && stale > 0 {
+            prof::add(&prof::T_REPAIR, t_rep);
             let mut b = best.unwrap();
             // manifold fixup: the repair rounds trade quality against holes; if the best round still has faces covered by three cells (orphans), keep merging wall
             // nodes of exactly those quads (no quality-driven merges, which would create new overlaps elsewhere) until none is left
             let mut b_flen = best_state.0;
+            let t_man = Instant::now();
             if b.stats.nonmanifold > 0 {
                 let mut fz = forced[..best_state.0].to_vec();
                 let mut o2 = opt.clone();
@@ -1271,7 +1377,9 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool], fol
             // Fold fixup. A wall face folded against its shell quad (a fan bridging two close edges, a sliver between a large trailing-edge fan and
             // the next feet) makes its first cell invalid whatever happens above it. The folded face's cluster is absorbed by a neighbouring wall
             // node (`fold_absorbs`), which keeps its position; kept while the mesh improves by `mesh_key`. A/B: MANTLE_NO_FOLD_FIX.
+            prof::add(&prof::T_MANIFOLD, t_man);
             let mut absorbs: Vec<(u32, u32)> = Vec::new();
+            let t_fold = Instant::now();
             if fold {
                 for it in 0..6 {
                     let (nf, new) = fold_absorbs(&hc.shell, &b, opt.n.max(1));
@@ -1299,12 +1407,14 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool], fol
                     }
                 }
             }
+            prof::add(&prof::T_FOLD, t_fold);
             b.stats.fold_merges = absorbs.len();
             let mut fold_stats = (b.stats.folded_before, b.stats.fold_merges, b.stats.folded_after);
             let absorb: &[(u32, u32)] = &absorbs;
             let prepolish = b.stats.n_nonpositive;
             // final polish (Laplacian smoothing + untangling) of the best few rounds; rounds are compared before polishing, which they
             // respond to very differently, so a runner-up can end up better
+            let t_pol = Instant::now();
             if opt.smooth_sweeps > 0 {
                 cands.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
                 let key = |l: &LayerMesh| mesh_key(&l.stats);
@@ -1345,12 +1455,14 @@ fn build_rounds(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, ef: &[bool], fol
                     b.stats.repair_merges = m;
                 }
             }
+            prof::add(&prof::T_POLISH, t_pol);
             (b.stats.folded_before, b.stats.fold_merges, b.stats.folded_after) = fold_stats;
             b.stats.pass0_nonpos = pass0;
             b.stats.prepolish_nonpos = prepolish;
             b.stats.feat = feat.stats.clone();
             b.stats.laplace = hstats;
             b.stats.t_layers = t0.elapsed().as_secs_f64();
+            prof::add(&prof::T_ROUNDS, t0);
             return (b, best_en);
         }
         forced.extend(pairs);
@@ -2275,7 +2387,17 @@ const FAN_BEND: f64 = 0.3;
 /// `ef`: columns released from the curve nodes of `edge_nodes` (their fan produced an invalid cell in an earlier round; they keep their
 /// proximity foot). Returns the mesh, the wall-node pairs to merge, the curved columns of invalid cells and the edge-node columns to release:
 /// every column of a curve node that a column of an invalid cell sits on.
+#[allow(clippy::too_many_arguments)]
 fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)], absorb: &[(u32, u32)], fs: &[bool], ef: &[bool], traces: &[TraceOut], feat: &Features, polish: bool) -> (LayerMesh, Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
+    let t = Instant::now();
+    let r = build_pass_inner(hc, bvh, opt, forced, absorb, fs, ef, traces, feat, polish);
+    prof::inc(&prof::N_PASS);
+    prof::add(&prof::T_PASS, t);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pass_inner(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)], absorb: &[(u32, u32)], fs: &[bool], ef: &[bool], traces: &[TraceOut], feat: &Features, polish: bool) -> (LayerMesh, Vec<(u32, u32)>, Vec<u32>, Vec<u32>) {
     let t0 = Instant::now();
     let mut bad_pairs: Vec<(u32, u32)> = Vec::new();
     let (mut fb_ok, mut fb_bad) = (0usize, 0usize);
@@ -2742,7 +2864,9 @@ fn build_pass(hc: &HexCore, bvh: &Bvh, opt: &LayerOptions, forced: &[(u32, u32)]
         }
     };
     if opt.smooth_sweeps > 0 && n > 1 && polish {
+        let t_sm = Instant::now();
         st.smooth_moves = smooth_layer_nodes(&mut pts, bvh, sh, &node, n, opt.smooth_sweeps, polish);
+        prof::add(&prof::T_SMOOTH, t_sm);
     }
     // measured first-cell heights, every column (merged ones included), from the final node positions: wall node to first column node (chord)
     // and the true wall distance (bvh) of the first column node
@@ -3463,33 +3587,61 @@ fn color_columns(cols: &[usize], vq: &[Vec<u32>], sh: &crate::hexcore::ShellQuad
     out
 }
 
-/// Apply `f(pts, column)` to all columns, colour by colour, the columns of one colour in parallel. `f` may only write the nodes of its own column
+/// Apply `f(pts, column, t)` to all columns, colour by colour, the columns of one colour in parallel. `f` may only write the nodes of its own column
 /// (guaranteed by the colouring: the nodes it reads belong to columns of other colours, which are not being written in this phase).
-fn par_colors(colors: &[Vec<usize>], pts: &mut [V3], f: &(dyn Fn(&mut [V3], usize) -> usize + Sync)) -> usize {
+/// `t` is a time stamp `t0 + colour index`, strictly increasing across calls when the caller advances `t0` by the number of colours.
+fn par_colors(colors: &[Vec<usize>], pts: &mut [V3], t0: i64, f: &(dyn Fn(&mut [V3], usize, i64) -> usize + Sync)) -> usize {
+    par_colors_p(colors, pts, t0, f, false)
+}
+
+/// `par_colors` with thread-balance profiling of the untangle (`prof` = true): wall time of the parallel phases, summed and slowest thread
+/// busy time, and wall time of the colours too small to run in parallel.
+fn par_colors_p(colors: &[Vec<usize>], pts: &mut [V3], t0: i64, f: &(dyn Fn(&mut [V3], usize, i64) -> usize + Sync), prof_on: bool) -> usize {
     let nt = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let shared = SharedPts(pts.as_mut_ptr(), pts.len());
     let mut total = 0;
-    for cs in colors {
-        if cs.len() < 2 * nt {
+    // untangle columns are expensive searches: any colour of 2+ columns pays for its threads (A/B: MANTLE_UNT_SMALL_SERIAL=1); the cheap
+    // Laplacian columns stay serial below 2 nt. Exact either way (the columns of one colour are independent).
+    let min_par = if prof_on && std::env::var_os("MANTLE_UNT_SMALL_SERIAL").is_none() { 2 } else { 2 * nt };
+    for (ci, cs) in colors.iter().enumerate() {
+        let t = t0 + ci as i64;
+        if cs.len() < min_par {
+            let ts = Instant::now();
             let s = unsafe { std::slice::from_raw_parts_mut(shared.0, shared.1) };
-            total += cs.iter().map(|&i| f(s, i)).sum::<usize>();
+            total += cs.iter().map(|&i| f(s, i, t)).sum::<usize>();
+            if prof_on {
+                prof::add(&prof::T_UPC_SERIAL, ts);
+            }
             continue;
         }
         let per = cs.len().div_ceil(nt);
+        let tw = Instant::now();
+        let busy: Vec<std::sync::atomic::AtomicU64> = (0..nt + 1).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
         total += std::thread::scope(|sc| {
             let hs: Vec<_> = cs
                 .chunks(per)
-                .map(|ch| {
+                .enumerate()
+                .map(|(ti, ch)| {
                     let sp = &shared;
+                    let busy = &busy;
                     sc.spawn(move || {
+                        let tb = Instant::now();
                         // SAFETY: see above; the threads write disjoint columns
                         let s = unsafe { std::slice::from_raw_parts_mut(sp.0, sp.1) };
-                        ch.iter().map(|&i| f(s, i)).sum::<usize>()
+                        let r = ch.iter().map(|&i| f(s, i, t)).sum::<usize>();
+                        busy[ti].store(tb.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        r
                     })
                 })
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).sum::<usize>()
         });
+        if prof_on {
+            prof::add(&prof::T_UPC_WALL, tw);
+            let b: Vec<u64> = busy.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+            prof::T_UPC_BUSY.fetch_add(b.iter().sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+            prof::T_UPC_MAXT.fetch_add(b.iter().copied().max().unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        }
     }
     total
 }
@@ -3632,14 +3784,58 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
     };
     let mut moves = 0;
     let sweeps = if crate::exp::on("no-layer-sweeps") { 0 } else { sweeps };
+    // Exact skip (A/B: MANTLE_NO_SWEEP_SKIP): a column's move depends only on the points of the cells of its quad ring, so a column that made
+    // no move at its last evaluation and whose ring points have not moved since then would make no move again. Stamps per point id (merged
+    // columns share points). Columns of one colour share no quad, so a stamp equal to the current phase never belongs to a ring point.
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    let skip = std::env::var_os("MANTLE_NO_SWEEP_SKIP").is_none();
+    let moved_t: Vec<AtomicI64> = if skip { (0..pts.len()).map(|_| AtomicI64::new(-1)).collect() } else { Vec::new() };
+    let eval_t: Vec<AtomicI64> = if skip { (0..nv).map(|_| AtomicI64::new(-1)).collect() } else { Vec::new() };
+    let smooth_col_t = |pts: &mut [V3], i: usize, t: i64| -> usize {
+        if !skip {
+            prof::inc(&prof::N_EVAL);
+            return smooth_col(pts, i);
+        }
+        let e = eval_t[i].load(Relaxed);
+        if e >= 0 && !vq[i].iter().any(|&qi| sh.quads[qi as usize].iter().any(|&v| (0..=n).any(|k| moved_t[node(v as usize, k) as usize].load(Relaxed) > e))) {
+            prof::inc(&prof::N_SKIP);
+            return 0;
+        }
+        prof::inc(&prof::N_EVAL);
+        let old: Vec<V3> = (1..n).map(|k| pts[node(i, k) as usize]).collect();
+        let m = smooth_col(pts, i);
+        if m > 0 {
+            for k in 1..n {
+                let pid = node(i, k) as usize;
+                if pts[pid] != old[k - 1] {
+                    moved_t[pid].store(t, Relaxed);
+                }
+            }
+            eval_t[i].store(-1, Relaxed);
+        } else {
+            eval_t[i].store(t, Relaxed);
+        }
+        m
+    };
+    let t_lap = Instant::now();
+    let mut t0 = 0i64;
     for _ in 0..sweeps {
-        let moved = par_colors(&colors, pts, &smooth_col);
+        let moved = par_colors(&colors, pts, t0, &smooth_col_t);
+        t0 += colors.len() as i64;
         moves += moved;
         if moved == 0 {
             break;
         }
     }
-    if polish { moves + untangle_layer_nodes(pts, bvh, sh, node, n, &vq, &adj, &cell_sj) } else { moves }
+    prof::add(&prof::T_LAP, t_lap);
+    if polish {
+        let t_unt = Instant::now();
+        let m = untangle_layer_nodes(pts, bvh, sh, node, n, &vq, &adj, &cell_sj);
+        prof::add(&prof::T_UNT, t_unt);
+        moves + m
+    } else {
+        moves
+    }
 }
 
 /// Untangling of the remaining non-positive layer cells: every free column node (levels 1..n-1) of a quad whose minimum SJ is below 0.02 is moved by a
@@ -3663,9 +3859,28 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
     }
     let orig: Vec<V3> = pts.to_vec();
     let qidx: Vec<usize> = (0..sh.quads.len()).collect();
-    let untangle_col = |pts: &mut [V3], i: usize| -> usize {
+    // Search economy, opt-in (changes meshes): MANTLE_UNT_TOL = minimum relative gain for a step to count as a move (default 0: any gain),
+    // MANTLE_UNT_MINSTEP = the search ends once the step is below h / value (default: never). Tried as defaults on 29 Dec (2-3x faster
+    // untangle at y+1) and rejected: the tiny moves at hard spots precondition the fallback's node relaxation, and without them negative
+    // cells appeared (Ahmed y+1 0 -> 22 with 1e-2 / 32; wing2 y+1 0 -> 8 with the step floor alone).
+    let envf = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+    let unt_tol = envf("MANTLE_UNT_TOL", 0.0);
+    let unt_minstep = envf("MANTLE_UNT_MINSTEP", f64::INFINITY);
+    use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+    let skip = std::env::var_os("MANTLE_NO_SWEEP_SKIP").is_none();
+    let moved_t: Vec<AtomicI64> = if skip { (0..pts.len()).map(|_| AtomicI64::new(-1)).collect() } else { Vec::new() };
+    let eval_t: Vec<AtomicI64> = if skip { (0..nv).map(|_| AtomicI64::new(-1)).collect() } else { Vec::new() };
+    // Exact per-node skip (A/B: MANTLE_NO_LEVEL_SKIP): the search at level k reads only the nodes at levels k-1..k+1 of the columns of its
+    // quad ring (cells k-1 and k, the step `h`, the segment bounds) plus fixed data, so a node whose last search made no move is not searched
+    // again until one of those nodes moves. `lev_t[pid]` = time of that search; moves are stamped at once (`>=`: a move of the same column at
+    // the same time counts, conservatively).
+    let lskip = skip && std::env::var_os("MANTLE_NO_LEVEL_SKIP").is_none();
+    let lev_t: Vec<AtomicI64> = if lskip { (0..pts.len()).map(|_| AtomicI64::new(-1)).collect() } else { Vec::new() };
+    let untangle_col = |pts: &mut [V3], i: usize, t: i64| -> usize {
         let mut moved = 0;
+        let (mut c_lev, mut c_search, mut c_k1, mut c_fail, mut c_iter, mut c_cand, mut c_tiny) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         for k in 1..n {
+            c_lev += 1;
             let pid = node(i, k) as usize;
             // objective: minus the summed squared shortfall of the incident cells below SJ 0.05 (a pure min-SJ objective lets
             // the other cells sink to just above the old minimum)
@@ -3685,6 +3900,18 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
             if cur >= 0.0 {
                 continue;
             }
+            if lskip {
+                let e = lev_t[pid].load(Relaxed);
+                if e >= 0 && !vq[i].iter().any(|&qi| sh.quads[qi as usize].iter().any(|&v| (k - 1..=k + 1).any(|kk| moved_t[node(v as usize, kk) as usize].load(Relaxed) >= e))) {
+                    prof::inc(&prof::N_LSKIP);
+                    continue;
+                }
+            }
+            let moved0 = moved;
+            c_search += 1;
+            if k == 1 {
+                c_k1 += 1;
+            }
             let old0 = pts[pid];
             let mut h = f64::INFINITY;
             for kk in [k - 1, k + 1] {
@@ -3696,6 +3923,10 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
             let d0 = if k == 1 { bvh.closest(old0).0 } else { 0.0 };
             let mut step = 0.5 * h;
             for _ in 0..12 {
+                if step < h / unt_minstep {
+                    break;
+                }
+                c_iter += 1;
                 let base = pts[pid];
                 let mut best = (cur, base);
                 for d in &dirs {
@@ -3717,13 +3948,18 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
                         }
                     }
                     pts[pid] = cand;
+                    c_cand += 1;
                     let v = local(pts);
                     if v > best.0 + 1e-12 {
                         best = (v, cand);
                     }
                 }
-                pts[pid] = best.1;
-                if best.0 > cur + 1e-12 {
+                pts[pid] = base;
+                if best.0 > cur + (unt_tol * cur.abs()).max(1e-12) {
+                    pts[pid] = best.1;
+                    if best.0 - cur < 1e-3 * cur.abs() {
+                        c_tiny += 1;
+                    }
                     cur = best.0;
                     moved += 1;
                     if cur >= 0.0 {
@@ -3733,13 +3969,58 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
                     step *= 0.5;
                 }
             }
+            if cur < 0.0 {
+                c_fail += 1;
+            }
+            if lskip {
+                if moved > moved0 {
+                    moved_t[pid].store(t, Relaxed);
+                    lev_t[pid].store(-1, Relaxed);
+                } else {
+                    lev_t[pid].store(t, Relaxed);
+                }
+            }
+        }
+        for (c, v) in [(&prof::N_ULEV, c_lev), (&prof::N_USEARCH, c_search), (&prof::N_USEARCH_K1, c_k1), (&prof::N_UFAIL, c_fail), (&prof::N_UITER, c_iter), (&prof::N_UCAND, c_cand), (&prof::N_UTINY, c_tiny)] {
+            c.fetch_add(v, std::sync::atomic::Ordering::Relaxed);
         }
         moved
     };
+    // Exact skip (A/B: MANTLE_NO_SWEEP_SKIP), as in `smooth_layer_nodes`: a column's search depends only on the points of its quad ring (and
+    // on `orig`, which is fixed), so a column whose last search made no move and whose ring points have not moved since would fail again.
+    let untangle_col_t = |pts: &mut [V3], i: usize, t: i64| -> usize {
+        if !skip {
+            prof::inc(&prof::N_UEVAL);
+            return untangle_col(pts, i, t);
+        }
+        let e = eval_t[i].load(Relaxed);
+        if e >= 0 && !vq[i].iter().any(|&qi| sh.quads[qi as usize].iter().any(|&v| (0..=n).any(|k| moved_t[node(v as usize, k) as usize].load(Relaxed) > e))) {
+            prof::inc(&prof::N_USKIP);
+            return 0;
+        }
+        prof::inc(&prof::N_UEVAL);
+        let old: Vec<V3> = (1..n).map(|k| pts[node(i, k) as usize]).collect();
+        let m = untangle_col(pts, i, t);
+        if m > 0 {
+            for k in 1..n {
+                let pid = node(i, k) as usize;
+                if pts[pid] != old[k - 1] {
+                    moved_t[pid].store(t, Relaxed);
+                }
+            }
+            eval_t[i].store(-1, Relaxed);
+        } else {
+            eval_t[i].store(t, Relaxed);
+        }
+        m
+    };
+    let mut tc = 0i64;
     let mut moves = 0;
     let mut prev_bad = usize::MAX;
     let mut stall = 0;
     for _round in 0..10 {
+        let t_scan = Instant::now();
+        prof::inc(&prof::N_UROUNDS);
         let qm: Vec<f64> = par_map(&qidx, |&qi| quad_min(pts, qi));
         // stop when a round no longer reduces the number of bad quads (the remaining ones cannot be untangled by moving their nodes)
         let nbad = qm.iter().filter(|&&v| v < PYR_MIN).count();
@@ -3777,7 +4058,9 @@ fn untangle_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQua
         let frozen = band_columns(sh);
         let cols: Vec<usize> = (0..nv).filter(|&i| act[i] && !frozen[i]).collect();
         let colors = color_columns(&cols, vq, sh, nv);
-        let moved = par_colors(&colors, pts, &untangle_col);
+        prof::add(&prof::T_UNT_SCAN, t_scan);
+        let moved = par_colors_p(&colors, pts, tc, &untangle_col_t, true);
+        tc += colors.len() as i64;
         moves += moved;
         if moved == 0 {
             break;
@@ -3873,6 +4156,34 @@ mod tests {
     use crate::hexcore::{self, Options};
     use crate::octree::{Clip, Octree, SignMode, SizeField};
     use std::f64::consts::PI;
+
+    #[test]
+    fn laplace_mv_independent_of_thread_count() {
+        // 1D chain, n not a multiple of the block size; values with many significant bits so the summation order shows
+        let n = 3 * MV_BLOCK + 517;
+        let nb: Vec<[u32; 6]> = (0..n)
+            .map(|i| {
+                let mut a = [u32::MAX; 6];
+                if i > 0 {
+                    a[0] = (i - 1) as u32;
+                }
+                if i + 1 < n {
+                    a[1] = (i + 1) as u32;
+                }
+                a
+            })
+            .collect();
+        let diag: Vec<f64> = (0..n).map(|i| 2.5 + (i as f64 * 0.37).sin()).collect();
+        let p: Vec<f64> = (0..n).map(|i| (i as f64 * 1.618).cos() * 1e3 + 1.0 / (1.0 + i as f64)).collect();
+        let mut o1 = vec![0.0; n];
+        let s1 = laplace_mv(&nb, &diag, 1, &p, &mut o1);
+        for nt in [2, 3, 4, 7, 16, 64] {
+            let mut o = vec![0.0; n];
+            let s = laplace_mv(&nb, &diag, nt, &p, &mut o);
+            assert_eq!(s.to_bits(), s1.to_bits(), "nt {nt}");
+            assert_eq!(o, o1);
+        }
+    }
 
     fn sphere(c: V3, r: f64) -> Vec<Tri> {
         let (nu, nv) = (96usize, 48usize);
