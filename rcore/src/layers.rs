@@ -1529,46 +1529,60 @@ fn fold_absorbs(sh: &crate::hexcore::ShellQuads, lm: &LayerMesh, n: usize) -> (u
     };
     let folded: Vec<usize> = (0..sh.quads.len()).filter(|&qi| cos_q(sh.quads[qi].map(|v| cur[v as usize]), &sh.quads[qi]).is_some_and(|c| c < 0.0)).collect();
     let mut out = Vec::new();
-    for &qi in &folded {
-        let q = sh.quads[qi];
-        if cos_q(q.map(|v| cur[v as usize]), &q).is_none_or(|c| c >= 0.0) {
-            continue;
-        }
-        let elen = (0..4).map(|t| norm(sub(sh.pts[q[t] as usize], sh.pts[q[(t + 1) % 4] as usize]))).sum::<f64>() / 4.0;
-        let mut best: Option<(f64, usize, usize)> = None;
-        for a in 0..4 {
-            for b in 0..4 {
+    // knobs: passes over the still-folded quads (a merge changes the neighbours), the cosine every touched wall face must keep after the
+    // merge (0: unfolded; the earlier 0.1 rejected merges that leave a touched face valid but steep: winglet 18 -> 8 negative cells with 0),
+    // the reach in mean shell edges (2 tested: no better)
+    let envf = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+    let passes = envf("MANTLE_FOLD_PASSES", 1.0) as usize;
+    let cos_min = envf("MANTLE_FOLD_COS", 0.0);
+    let reach = envf("MANTLE_FOLD_REACH", 1.0);
+    for pass in 0..passes.max(1) {
+        let todo: Vec<usize> = if pass == 0 { folded.clone() } else { (0..sh.quads.len()).filter(|&qi| cos_q(sh.quads[qi].map(|v| cur[v as usize]), &sh.quads[qi]).is_some_and(|c| c < 0.0)).collect() };
+        let n_out = out.len();
+        for &qi in &todo {
+            let q = sh.quads[qi];
+            if cos_q(q.map(|v| cur[v as usize]), &q).is_none_or(|c| c >= 0.0) {
+                continue;
+            }
+            let elen = (0..4).map(|t| norm(sub(sh.pts[q[t] as usize], sh.pts[q[(t + 1) % 4] as usize]))).sum::<f64>() / 4.0;
+            let mut best: Option<(f64, usize, usize)> = None;
+            for a in 0..4 {
+                for b in 0..4 {
+                    let (na, nb) = (cur[q[a] as usize], cur[q[b] as usize]);
+                    if na == nb {
+                        continue;
+                    }
+                    let dist = norm(sub(p[na as usize], p[nb as usize]));
+                    if dist > reach * elen {
+                        continue;
+                    }
+                    let movers = &cl[&na];
+                    let mut seen: Vec<u32> = movers.iter().flat_map(|&i| vq[i as usize].iter().copied()).collect();
+                    seen.sort_unstable();
+                    seen.dedup();
+                    let ok = seen.iter().all(|&qj| {
+                        let qq = sh.quads[qj as usize];
+                        let ids = qq.map(|v| if cur[v as usize] == na { nb } else { cur[v as usize] });
+                        simple_loop(ids) && cos_q(ids, &qq).is_none_or(|c| c > cos_min)
+                    });
+                    let cost = movers.len() as f64 * dist;
+                    if ok && best.is_none_or(|x| cost < x.0) {
+                        best = Some((cost, a, b));
+                    }
+                }
+            }
+            if let Some((_, a, b)) = best {
                 let (na, nb) = (cur[q[a] as usize], cur[q[b] as usize]);
-                if na == nb {
-                    continue;
+                let movers = cl.remove(&na).unwrap_or_default();
+                for &i in &movers {
+                    cur[i as usize] = nb;
                 }
-                let dist = norm(sub(p[na as usize], p[nb as usize]));
-                if dist > elen {
-                    continue;
-                }
-                let movers = &cl[&na];
-                let mut seen: Vec<u32> = movers.iter().flat_map(|&i| vq[i as usize].iter().copied()).collect();
-                seen.sort_unstable();
-                seen.dedup();
-                let ok = seen.iter().all(|&qj| {
-                    let qq = sh.quads[qj as usize];
-                    let ids = qq.map(|v| if cur[v as usize] == na { nb } else { cur[v as usize] });
-                    simple_loop(ids) && cos_q(ids, &qq).is_none_or(|c| c > 0.1)
-                });
-                let cost = movers.len() as f64 * dist;
-                if ok && best.is_none_or(|x| cost < x.0) {
-                    best = Some((cost, a, b));
-                }
+                cl.entry(nb).or_default().extend(movers);
+                out.push((q[a], q[b]));
             }
         }
-        if let Some((_, a, b)) = best {
-            let (na, nb) = (cur[q[a] as usize], cur[q[b] as usize]);
-            let movers = cl.remove(&na).unwrap_or_default();
-            for &i in &movers {
-                cur[i as usize] = nb;
-            }
-            cl.entry(nb).or_default().extend(movers);
-            out.push((q[a], q[b]));
+        if out.len() == n_out {
+            break;
         }
     }
     (folded.len(), out)

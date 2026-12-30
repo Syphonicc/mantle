@@ -1341,10 +1341,12 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
     }
     // 1c. node relaxation (Freitag & Plassmann 2000 style local optimisation; Amenta, Bern & Eppstein 1999 for the per-node problem): the
     //     layer nodes of the columns around every quad that still holds an invalid cell (one ring wider; wall nodes stay on the surface,
-    //     shell nodes are fixed) are moved one at a time to maximise the worst face of their incident cells, scored as the cosine between the
-    //     face area vector and the cell-centre-to-face-centre vector (positive exactly when OpenFOAM's face-pyramid test passes, bounded and
-    //     scale free). Pattern search per node, Gauss-Seidel sweeps; kept only if OpenFOAM's invalid count drops. Fixes cells without merging
-    //     them, so the layers stay. A/B: MANTLE_NO_NODE_RELAX
+    //     shell nodes are fixed) are moved one at a time. Cell score: the cosine between the face area vector and the cell-centre-to-face-
+    //     centre vector, worst face (positive exactly when OpenFOAM's face-pyramid test passes, bounded and scale free), min with SU2's.
+    //     Objective per node: minus the sum of squared shortfalls below 0.05 over its cells, plus a negative-volume term for fully inverted
+    //     cells; no valid cell may become invalid. Pattern search per node, Gauss-Seidel sweeps; each group of points that shares no cell
+    //     with another is kept only if the stack merges will leave it better (below). Fixes cells without merging them, so the layers
+    //     stay. A/B: MANTLE_NO_NODE_RELAX
     if std::env::var_os("MANTLE_NO_NODE_RELAX").is_none() {
         let bq = bad_quads(lm);
         let badq: Vec<usize> = (0..nq).filter(|&q| !bq[q].is_empty()).collect();
@@ -1493,7 +1495,27 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
             let count_all = |lm: &LayerMesh| foam_invalid(&lm.mesh, 0).iter().filter(|&&b| b).count();
             let before = count_all(lm);
             let mut moved = 0usize;
-            for _sweep in 0..12 {
+            // objective: smooth sum of squared shortfalls below 0.05 over the incident cells, with no valid cell allowed to become invalid
+            // (Knupp-style untangling). The max-min objective (A/B: MANTLE_RELAX_MAXMIN=1) cannot move a node whose worst cell is held by other
+            // nodes (a column inverted at every level), so the stage made no move there: hard set H1-H4 (docs) kept 0 moves with it.
+            let sum0 = std::env::var_os("MANTLE_RELAX_MAXMIN").is_none();
+            let mut sum_mode = sum0;
+            // max-min finish (MANTLE_RELAX_MM_SWEEPS, sweeps after the smooth ones): the smooth objective spreads the shortfall and can stall
+            // with one cell of a repaired column still inverted (junction y+1 layer 3); max-min then pushes on that worst cell
+            let mm_sweeps: usize = if sum0 { std::env::var("MANTLE_RELAX_MM_SWEEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
+            let mut mm_from = usize::MAX;
+            let vol_pen = std::env::var_os("MANTLE_RELAX_NO_VOLPEN").is_none();
+            let max_sweeps: usize = std::env::var("MANTLE_RELAX_SWEEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+            let mut sweeps_used = 0;
+            // axial freedom (MANTLE_RELAX_AXIAL=1, plan v4 item 3): a node still touching an invalid cell after 4 sweeps may move in 3D (not
+            // only across its column) with its wall distance within 50 %; the lateral-only search leaves single cells of a re-tangled
+            // column inverted (junction y+1, layer 3 of a column that was inverted at every level)
+            let axial = std::env::var_os("MANTLE_RELAX_AXIAL").is_some();
+            // level-1 nodes set the first-cell height: they keep the lateral-only rule (axial moves there cost the cylinder y+1 2 % of its
+            // wall on target)
+            let lvl1: std::collections::HashSet<usize> = cols.iter().map(|&i| node(i, 1)).collect();
+            for _sweep in 0..max_sweeps + mm_sweeps {
+                sweeps_used += 1;
                 let mut gain = false;
                 for &(p, on_wall) in &free {
                     let Some(cs) = inc.get(&p) else { continue };
@@ -1520,6 +1542,31 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
                     if cur > 0.2 {
                         continue;
                     }
+                    let valid0: Vec<bool> = cs.iter().map(|&c| cell_q(&lm.mesh, c as usize) > 0.0).collect();
+                    // the score saturates at -1, so a fully inverted cell costs nothing to invert further and was sacrificed for its
+                    // neighbours (junction y+1: layer 3 went from -1.7e-8 to -4.4e-8 and stayed negative); its negative volume, scaled by the
+                    // mean incident cell volume, keeps a gradient (A/B: MANTLE_RELAX_NO_VOLPEN=1)
+                    let vref = if vol_pen { cs.iter().map(|&c| lm.mesh.cell_volume(c as usize).abs()).sum::<f64>() / cs.len().max(1) as f64 } else { 0.0 };
+                    let sobj = |m: &crate::cutmesh::CutMesh| -> Option<f64> {
+                        let mut acc = 0.0;
+                        for (j, &c) in cs.iter().enumerate() {
+                            let q = cell_q(m, c as usize);
+                            if valid0[j] && q <= 0.0 {
+                                return None;
+                            }
+                            acc -= (0.05 - q.max(-1.0)).max(0.0).powi(2);
+                            if vol_pen && q <= -0.99 && vref > 0.0 {
+                                let v = m.cell_volume(c as usize);
+                                if v < 0.0 {
+                                    acc -= (v / vref).powi(2);
+                                }
+                            }
+                        }
+                        Some(acc)
+                    };
+                    if sum_mode {
+                        cur = sobj(&lm.mesh).unwrap_or(f64::NEG_INFINITY);
+                    }
                     order.sort_by(|&a, &b| cell_q(&lm.mesh, a as usize).total_cmp(&cell_q(&lm.mesh, b as usize)));
                     // local lengths: shortest and longest edge from p within its cells (near the wall the column edges are ~dy0, the
                     // lateral ones a surface cell: steps on both scales)
@@ -1544,6 +1591,7 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
                     if !h.is_finite() {
                         continue;
                     }
+                    let stuck = axial && _sweep >= 4 && !on_wall && !lvl1.contains(&p) && score(&lm.mesh) <= 0.0;
                     let steps: Vec<f64> = [0.5, 0.25, 0.12, 0.06].iter().map(|f| f * hmax).chain([0.6, 0.3, 0.15, 0.07].iter().map(|f| f * h)).collect();
                     for &stp in &steps {
                         let base = lm.mesh.points[p];
@@ -1553,7 +1601,7 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
                             // and a candidate must keep the wall distance within 10 %: at y+ 1 a sideways move of a surface cell along a
                             // column that leans by a few degrees changes a 1e-6 first height by orders of magnitude
                             let wn = (!on_wall).then(|| wall_dir.get(&p).copied()).flatten();
-                            let d = match wn.or_else(|| axis.get(&p).copied()).as_ref() {
+                            let d = match if stuck { None } else { wn.or_else(|| axis.get(&p).copied()) }.as_ref() {
                                 Some(ax) => {
                                     let t = dot3(*d0, *ax);
                                     let l = [d0[0] - t * ax[0], d0[1] - t * ax[1], d0[2] - t * ax[2]];
@@ -1579,14 +1627,21 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
                                 }
                             } else if let Some(&d0w) = wall_dist.get(&p) {
                                 let dw = bvh.closest(cand).0;
-                                if (dw - d0w).abs() > 0.1 * d0w {
+                                if (dw - d0w).abs() > if stuck { 0.5 } else { 0.1 } * d0w {
                                     continue;
                                 }
                             }
                             lm.mesh.points[p] = cand;
-                            let bar = best.map_or(cur + 1e-9, |x: (f64, V3)| x.0);
-                            if let Some(sc) = above(&lm.mesh, &order, bar) {
-                                best = Some((sc, cand));
+                            if sum_mode {
+                                let bar = best.map_or(cur + 1e-12, |x: (f64, V3)| x.0);
+                                if let Some(sc) = sobj(&lm.mesh).filter(|&v| v > bar) {
+                                    best = Some((sc, cand));
+                                }
+                            } else {
+                                let bar = best.map_or(cur + 1e-9, |x: (f64, V3)| x.0);
+                                if let Some(sc) = above(&lm.mesh, &order, bar) {
+                                    best = Some((sc, cand));
+                                }
                             }
                         }
                         lm.mesh.points[p] = base;
@@ -1602,9 +1657,131 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
                         moved += 1;
                     }
                 }
-                if !gain {
+                let stop = !gain && (!axial || _sweep >= 4);
+                if sum_mode && mm_sweeps > 0 && (stop || _sweep + 1 >= max_sweeps) {
+                    sum_mode = false;
+                    mm_from = _sweep + 1;
+                    continue;
+                }
+                if stop || (mm_from == usize::MAX && _sweep + 1 >= max_sweeps) || (mm_from != usize::MAX && _sweep + 1 >= mm_from + mm_sweeps) {
                     break;
                 }
+            }
+            // per-site acceptance (A/B: MANTLE_RELAX_GLOBAL=1 for all-or-nothing): the free points split into groups that share no cell; each group is kept only if
+            // its cells have fewer OpenFOAM-invalid cells and no more SU2-invalid ones than before, else its points go back. Exact and
+            // independent per group (a cell's points all belong to one group); one bad site no longer vetoes the others.
+            let mut site_kept = 0usize;
+            let mut site_reverted = 0usize;
+            let vol_guard = std::env::var_os("MANTLE_RELAX_NO_VOLGUARD").is_none();
+            if std::env::var_os("MANTLE_RELAX_GLOBAL").is_none() {
+                let mut par: Vec<usize> = (0..free.len()).collect();
+                fn find(par: &mut [usize], mut x: usize) -> usize {
+                    while par[x] != x {
+                        par[x] = par[par[x]];
+                        x = par[x];
+                    }
+                    x
+                }
+                let mut cell_pts: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
+                for (j, &(p, _)) in free.iter().enumerate() {
+                    if let Some(cs) = inc.get(&p) {
+                        for &c in cs {
+                            cell_pts.entry(c).or_default().push(j);
+                        }
+                    }
+                }
+                for js in cell_pts.values() {
+                    for w in js.windows(2) {
+                        let (a, b) = (find(&mut par, w[0]), find(&mut par, w[1]));
+                        if a != b {
+                            par[a.max(b)] = a.min(b);
+                        }
+                    }
+                }
+                let mut groups: std::collections::BTreeMap<usize, (Vec<usize>, Vec<u32>)> = std::collections::BTreeMap::new();
+                for j in 0..free.len() {
+                    let r = find(&mut par, j);
+                    groups.entry(r).or_default().0.push(j);
+                }
+                for (c, js) in &cell_pts {
+                    let r = find(&mut par, js[0]);
+                    groups.get_mut(&r).unwrap().1.push(*c);
+                }
+                // merge-aware acceptance (A/B: MANTLE_RELAX_NO_MERGEAWARE=1): the stack merge after this stage fixes a bad quad whose bad
+                // levels merge into one valid cell, so a group is judged by what the merges will leave: (negative-volume cells in quads no stack
+                // merge fixes, such quads, OpenFOAM-invalid cells), compared lexicographically. Junction y+1: fewer invalid cells but a mergeable
+                // stack turned into an unmergeable negative cell (0 -> 1 negative) under the plain count.
+                let merge_aware = std::env::var_os("MANTLE_RELAX_NO_MERGEAWARE").is_none();
+                let (fg_now, fg_was) = if merge_aware {
+                    let relaxed: Vec<V3> = orig.iter().map(|&(p, _)| lm.mesh.points[p]).collect();
+                    let a = lm.mesh.foam_geom().0;
+                    for &(p, x) in &orig {
+                        lm.mesh.points[p] = x;
+                    }
+                    let b = lm.mesh.foam_geom().0;
+                    for (t, &(p, _)) in orig.iter().enumerate() {
+                        lm.mesh.points[p] = relaxed[t];
+                    }
+                    (a, b)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let unres = |m: &crate::cutmesh::CutMesh, fg: &[(V3, V3)], cells: &[u32]| -> (usize, usize) {
+                    let mut qs: Vec<usize> = cells.iter().filter_map(|&c| { let c = c as usize; (c >= first && c < first + nq * n && m.foam_cell_score(c) <= 0.0).then(|| (c - first) / n) }).collect();
+                    qs.sort_unstable();
+                    qs.dedup();
+                    let (mut nneg, mut nu) = (0usize, 0usize);
+                    for &q in &qs {
+                        let badk: Vec<usize> = (1..=n).filter(|&k| m.foam_cell_score(cell(q, k)) <= 0.0).collect();
+                        let (lo0, hi0) = (badk[0], *badk.last().unwrap());
+                        let mut ok = false;
+                        for grow in [0usize, 1, 3, 8, n] {
+                            let (lo, hi) = (lo0.saturating_sub(grow).max(1), (hi0 + grow).min(n));
+                            if lo == hi && grow == 0 {
+                                continue;
+                            }
+                            let rc: Vec<u32> = (lo..=hi).map(|k| cell(q, k) as u32).collect();
+                            if m.group_valid(&rc, fg) {
+                                ok = true;
+                                break;
+                            }
+                            if lo == 1 && hi == n {
+                                break;
+                            }
+                        }
+                        if !ok {
+                            nu += 1;
+                            nneg += badk.iter().filter(|&&k| m.cell_volume(cell(q, k)) <= 0.0).count();
+                        }
+                    }
+                    (nneg, nu)
+                };
+                for (js, cells) in groups.values() {
+                    // (OpenFOAM-invalid, SU2-invalid, non-positive volume): a face-pyramid error must not turn into a negative cell
+                    let bad = |m: &crate::cutmesh::CutMesh| -> (usize, usize, usize) {
+                        (cells.iter().filter(|&&c| m.foam_cell_score(c as usize) <= 0.0).count(), cells.iter().filter(|&&c| !m.su2_cell_ok(c as usize)).count(), if vol_guard { cells.iter().filter(|&&c| m.cell_volume(c as usize) <= 0.0).count() } else { 0 })
+                    };
+                    let now = bad(&lm.mesh);
+                    let u_now = if merge_aware { unres(&lm.mesh, &fg_now, cells) } else { (0, 0) };
+                    let cur: Vec<V3> = js.iter().map(|&j| lm.mesh.points[orig[j].0]).collect();
+                    for &j in js {
+                        lm.mesh.points[orig[j].0] = orig[j].1;
+                    }
+                    let was = bad(&lm.mesh);
+                    let u_was = if merge_aware { unres(&lm.mesh, &fg_was, cells) } else { (0, 0) };
+                    let better = if merge_aware { (u_now.0, u_now.1, now.0) < (u_was.0, u_was.1, was.0) && now.1 <= was.1 } else { now.0 < was.0 && now.1 <= was.1 && now.2 <= was.2 };
+                    if better {
+                        for (t, &j) in js.iter().enumerate() {
+                            lm.mesh.points[orig[j].0] = cur[t];
+                        }
+                        site_kept += 1;
+                    } else if cur.iter().zip(js).any(|(x, &j)| *x != orig[j].1) {
+                        site_reverted += 1;
+                    }
+                }
+            }
+            if std::env::var_os("MANTLE_DBG_FALLBACK").is_some() {
+                eprintln!("NODE_RELAX sweeps {} groups kept {} reverted {}", sweeps_used, site_kept, site_reverted);
             }
             let after = count_all(lm);
             let su2_bad = |m: &crate::cutmesh::CutMesh| { let mut cs: Vec<u32> = free.iter().filter_map(|(p, _)| inc.get(p)).flatten().copied().collect(); cs.sort_unstable(); cs.dedup(); cs.iter().filter(|&&c| !m.su2_cell_ok(c as usize)).count() };
@@ -1652,6 +1829,35 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
     let (fg, _) = lm.mesh.foam_geom();
     let range_cells = |q: usize, lo: usize, hi: usize| -> Vec<u32> { (lo..=hi).map(|k| cell(q, k) as u32).collect() };
     let bad_list: Vec<usize> = (0..nq).filter(|&q| !bq[q].is_empty()).collect();
+    // partial stack merges (A/B: MANTLE_NO_PARTIAL_STACK=1): when no union over the whole bad range is valid (e.g. it holds the wall cell
+    // of a folded wall face, which no merge fixes), the bad levels are merged in short pieces, each a valid union; what no piece covers is
+    // left for the region merges (junction y+1: a repaired column kept one negative cell at layer 3 because its bad range began at layer 1)
+    let partial_on = std::env::var_os("MANTLE_NO_PARTIAL_STACK").is_none();
+    let partial_try = |q: usize| -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        if !partial_on {
+            return out;
+        }
+        let mut covered = 0usize;
+        for &k in &bq[q] {
+            let k = k as usize;
+            if k <= covered {
+                continue;
+            }
+            for (a, b) in [(0usize, 1usize), (1, 0), (1, 1), (0, 2), (2, 0), (1, 2), (2, 1), (2, 2)] {
+                if k < a + 1 || k - a <= covered || k + b > n {
+                    continue;
+                }
+                let (lo, hi) = (k - a, k + b);
+                if lm.mesh.group_valid(&range_cells(q, lo, hi), &fg) {
+                    out.push((lo, hi));
+                    covered = hi;
+                    break;
+                }
+            }
+        }
+        out
+    };
     let stack_try: Vec<Option<(usize, usize)>> = crate::tree::par_map(&bad_list, |&q| {
         let lo0 = *bq[q].iter().min().unwrap() as usize;
         let hi0 = *bq[q].iter().max().unwrap() as usize;
@@ -1670,17 +1876,28 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
         None
     });
     let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut group_q: Vec<Option<usize>> = vec![None; nq];
+    let mut group_q: Vec<Vec<usize>> = vec![Vec::new(); nq];
+    let mut is_partial: Vec<bool> = Vec::new();
     let mut left: Vec<usize> = Vec::new();
     for (j, &q) in bad_list.iter().enumerate() {
         match stack_try[j] {
             Some((lo, hi)) => {
-                group_q[q] = Some(groups.len());
+                group_q[q].push(groups.len());
                 groups.push(range_cells(q, lo, hi));
+                is_partial.push(false);
                 st.stack_merges += 1;
                 st.sites.push(FallbackSite { at: centre(&[q], &lm.mesh.points), action: "stack merged", quads: 1, wall_area: wall_area(q, &lm.mesh.points), layers: (lo as u8, hi as u8), first_h: level_h(&[q], if lo == 1 { hi } else { 1 }, &lm.mesh.points), flipped: false });
             }
-            None => left.push(q),
+            None => {
+                for (lo, hi) in partial_try(q) {
+                    group_q[q].push(groups.len());
+                    groups.push(range_cells(q, lo, hi));
+                    is_partial.push(true);
+                    st.stack_merges += 1;
+                    st.sites.push(FallbackSite { at: centre(&[q], &lm.mesh.points), action: "stack merged", quads: 1, wall_area: wall_area(q, &lm.mesh.points), layers: (lo as u8, hi as u8), first_h: level_h(&[q], 1, &lm.mesh.points), flipped: false });
+                }
+                left.push(q);
+            }
         }
     }
     // user regions (`--no-layers-at`): handled before the merges by `even_layers` (hex cells kept); nothing to merge here
@@ -1812,12 +2029,16 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
                 for &a in &qs {
                     taken[a] = true;
                     // a ring union holds whole stacks and replaces their stack merges; a grown union left those cells out
-                    if let Some(g) = group_q[a].filter(|_| !grown) {
-                        dropped[g] = true;
+                    // (partial pieces of a quad are dropped for grown unions too: the union may hold their cells)
+                    for &g in &group_q[a] {
+                        if !grown || is_partial[g] {
+                            dropped[g] = true;
+                        }
                     }
                 }
                 groups.push(un);
                 dropped.push(false);
+                is_partial.push(false);
                 st.region_merges += 1;
                 let area: f64 = qs.iter().map(|&a| wall_area(a, &lm.mesh.points)).sum();
                 st.grown_merges += grown as usize;

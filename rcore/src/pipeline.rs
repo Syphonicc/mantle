@@ -251,6 +251,23 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         Some(l) if spec.relax_first && (fb_on || !spec.no_layers.is_empty()) => Some(crate::layerfix::fallback(&hc, l, &crate::bvh::Bvh::new(tris), &spec.no_layers)),
         _ => None,
     };
+    if let (Some(l), true) = (lm.as_ref(), std::env::var_os("MANTLE_DBG_NEGCELLS").is_some()) {
+        // debug: every non-positive-volume cell after the fallback (layer level, 0 = core / pillow; centre; OpenFOAM score)
+        let first = l.mesh.cells.len() - l.cell_layer.len();
+        let mut k = 0;
+        for c in 0..l.mesh.cells.len() {
+            if l.mesh.cell_volume(c) <= 0.0 || (std::env::var_os("MANTLE_DBG_BADCELLS").is_some() && l.mesh.foam_cell_score(c) <= 0.0) {
+                let lev = if c >= first { l.cell_layer[c - first] } else { 0 };
+                let mut vs: Vec<u32> = l.mesh.cells[c].faces.iter().flat_map(|&f| l.mesh.faces[f as usize].verts.iter().copied()).collect();
+                vs.sort_unstable();
+                vs.dedup();
+                let cc = vs.iter().fold([0.0; 3], |a, &q| { let x = l.mesh.points[q as usize]; [a[0] + x[0], a[1] + x[1], a[2] + x[2]] }).map(|x| x / vs.len() as f64);
+                eprintln!("NEGCELL {} layer {} at {:.4e} {:.4e} {:.4e} vol {:.3e} foam {:.3}", c, lev, cc[0], cc[1], cc[2], l.mesh.cell_volume(c), l.mesh.foam_cell_score(c));
+                k += 1;
+            }
+        }
+        eprintln!("NEGCELL total {}", k);
+    }
     // last: cells still invalid are merged with a neighbour (local layer termination); changes cell ids
     // (the fallback supersedes it, and its cell ids for the report would go stale)
     let merged = match lm.as_mut() {
