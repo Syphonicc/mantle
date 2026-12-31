@@ -10,6 +10,27 @@ mantle wing.stl -o case --exp ortho-smooth,edge-bands
 
 Every run records the features it used: `"experimental": [...]` in `mantle_summary.json` and a line at the top of `mantle_report.md`. Combinations are not tested unless listed below.
 
+## First-height parameter studies
+
+```bash
+mantle examples/sphere.stl -o case --exp relax-step=2,relax-max=100,relax-rounds=4
+```
+
+These diagnostic settings control both the first relaxation and any retry
+after the layer fallback straightens columns. The defaults remain unchanged.
+
+| Setting | Default | Accepted values | Environment variable |
+|---|---:|---|---|
+| `relax-step` | 3 | finite multiplier greater than 1 | `MANTLE_EXP_RELAX_STEP` |
+| `relax-max` | 1000 | finite maximum factor at least 1 | `MANTLE_EXP_RELAX_MAX` |
+| `relax-rounds` | 8 | nonnegative integer | `MANTLE_EXP_RELAX_ROUNDS` |
+
+Each explicit value overrides its environment variable. Duplicate CLI values
+are rejected. These settings require active layers and `--relax-first on`.
+If you set any parameter, `relaxation_settings` in the JSON summary and the
+Markdown report include all three effective values. Alternative values have
+not been validated as general defaults.
+
 ## Status
 
 | feature | status | what it does | evidence (from the 19-20 Dec 2026 audit) |

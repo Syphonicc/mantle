@@ -75,34 +75,129 @@ pub const LIST: &[Exp] = &[
         what: "edge-aligned shell bands at sharp convex edges (docs/EDGE_SHELL_DESIGN_v1.md)",
         evidence: "M6 y+1 medium: severe faces 20.5k -> 883; band ends / sides break other sizes",
     },
+    Exp {
+        name: "relax-step",
+        env: "MANTLE_EXP_RELAX_STEP",
+        status: "diagnostic",
+        what: "first-height multiplier per round (> 1, default 3)",
+        evidence: "Parameter study only. No alternative default validated.",
+    },
+    Exp {
+        name: "relax-max",
+        env: "MANTLE_EXP_RELAX_MAX",
+        status: "diagnostic",
+        what: "maximum first-height factor (>= 1, default 1000)",
+        evidence: "Parameter study only. No alternative default validated.",
+    },
+    Exp {
+        name: "relax-rounds",
+        env: "MANTLE_EXP_RELAX_ROUNDS",
+        status: "diagnostic",
+        what: "maximum first-height rounds (nonnegative integer, default 8)",
+        evidence: "Parameter study only. No alternative default validated.",
+    },
 ];
 
-static ON: OnceLock<Vec<&'static str>> = OnceLock::new();
+/// The same values apply before and during the layer fallback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Relaxation {
+    pub step: f64,
+    pub max_factor: f64,
+    pub rounds: usize,
+}
 
-/// Switch features on for this run (call once, before meshing). Unknown names are an error.
-pub fn set(names: &[String]) -> Result<(), String> {
-    let mut v = Vec::new();
-    for n in names.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        match LIST.iter().find(|e| e.name == n) {
-            Some(e) => v.push(e.name),
-            None => return Err(format!("--exp: unknown feature '{n}' (see --list-exp)")),
+impl Default for Relaxation {
+    fn default() -> Self {
+        Self { step: 3.0, max_factor: 1000.0, rounds: 8 }
+    }
+}
+
+impl Relaxation {
+    pub fn description(self) -> String {
+        format!("relax-step={}, relax-max={}, relax-rounds={}", self.step, self.max_factor, self.rounds)
+    }
+
+    pub fn json(self) -> String {
+        format!("{{\"step\": {}, \"max_factor\": {}, \"rounds\": {}}}", self.step, self.max_factor, self.rounds)
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    names: Vec<&'static str>,
+    relaxation: Option<Relaxation>,
+}
+
+static ON: OnceLock<Selection> = OnceLock::new();
+
+fn is_setting(name: &str) -> bool {
+    matches!(name, "relax-step" | "relax-max" | "relax-rounds")
+}
+
+fn select(names: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Selection, String> {
+    let mut selected = Selection::default();
+    let mut overrides = Vec::new();
+    for arg in names.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let (name, value) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let e = LIST.iter().find(|e| e.name == name).ok_or_else(|| format!("--exp: unknown feature '{name}' (see --list-exp)"))?;
+        if is_setting(name) {
+            let value = value.ok_or_else(|| format!("--exp: expected {name}=VALUE"))?;
+            if overrides.iter().any(|&(n, _)| n == name) {
+                return Err(format!("--exp: duplicate setting {name}"));
+            }
+            overrides.push((e.name, value));
+        } else if value.is_some() {
+            return Err(format!("--exp: {name} does not take a value"));
+        } else {
+            selected.names.push(e.name);
         }
     }
-    ON.set(v).map_err(|_| "--exp given twice".to_string())
+    for e in LIST.iter().filter(|e| is_setting(e.name)) {
+        let value = overrides.iter().find(|&&(n, _)| n == e.name).map(|&(_, v)| v.to_owned()).or_else(|| env(e.env));
+        let Some(v) = value else { continue };
+        let r = selected.relaxation.get_or_insert_default();
+        let finite = || v.parse::<f64>().ok().filter(|x| x.is_finite());
+        match e.name {
+            "relax-step" => r.step = finite().filter(|&x| x > 1.0).ok_or("relax-step must be finite and > 1")?,
+            "relax-max" => r.max_factor = finite().filter(|&x| x >= 1.0).ok_or("relax-max must be finite and >= 1")?,
+            "relax-rounds" => r.rounds = v.parse().map_err(|_| "relax-rounds must be a nonnegative integer")?,
+            _ => unreachable!(),
+        }
+        selected.names.push(e.name);
+    }
+    Ok(selected)
+}
+
+/// Configure one run. Explicit CLI values take precedence over the environment.
+pub fn set(names: &[String]) -> Result<(), String> {
+    let selection = select(names, |k| std::env::var(k).ok())?;
+    ON.set(selection).map_err(|_| "--exp given twice".to_string())
+}
+
+pub fn relaxation() -> Option<Relaxation> {
+    ON.get().and_then(|s| s.relaxation)
 }
 
 /// Is feature `name` on (by `--exp` or by its legacy environment variable)?
 pub fn on(name: &str) -> bool {
-    if ON.get().is_some_and(|v| v.contains(&name)) {
+    if ON.get().is_some_and(|v| v.names.contains(&name)) {
         return true;
     }
     LIST.iter().find(|e| e.name == name).is_some_and(|e| std::env::var_os(e.env).is_some())
 }
 
-/// Numeric parameter of a feature from its environment variable, else `default` (when the feature is on).
+/// Numeric parameter of an enabled feature. Explicit settings override the environment.
 pub fn param(name: &str, default: f64) -> Option<f64> {
     if !on(name) {
         return None;
+    }
+    if let Some(r) = relaxation() {
+        match name {
+            "relax-step" => return Some(r.step),
+            "relax-max" => return Some(r.max_factor),
+            "relax-rounds" => return Some(r.rounds as f64),
+            _ => {}
+        }
     }
     let e = LIST.iter().find(|e| e.name == name)?;
     Some(std::env::var(e.env).ok().and_then(|s| s.parse().ok()).unwrap_or(default))
@@ -117,7 +212,8 @@ pub fn active() -> Vec<&'static str> {
 pub fn listing() -> String {
     let mut s = String::from("experimental features (off by default; enable with --exp name[,name...]; details and evidence: docs/EXPERIMENTAL.md)\n\n");
     for e in LIST {
-        s += &format!("  {:<18} [{}]\n      {}\n      evidence: {}\n", e.name, e.status, e.what, e.evidence);
+        let name = if is_setting(e.name) { format!("{}=VALUE", e.name) } else { e.name.to_owned() };
+        s += &format!("  {:<18} [{}]\n      {}\n      evidence: {}\n", name, e.status, e.what, e.evidence);
     }
     s
 }
@@ -125,6 +221,33 @@ pub fn listing() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relaxation_config_is_typed_and_cli_overrides_environment() {
+        assert!(select(&[], |_| None).unwrap().relaxation.is_none());
+        let names = ["predict-invalid", "relax-step=2", "relax-rounds=4"].map(String::from);
+        let config = select(&names, |key| match key {
+            "MANTLE_EXP_RELAX_STEP" => Some("1".into()),
+            "MANTLE_EXP_RELAX_MAX" => Some("100".into()),
+            _ => None,
+        }).unwrap();
+        assert!(config.names.contains(&"predict-invalid"));
+        let r = config.relaxation.unwrap();
+        assert_eq!(r, Relaxation { step: 2.0, max_factor: 100.0, rounds: 4 });
+        assert_eq!(r.json(), r#"{"step": 2, "max_factor": 100, "rounds": 4}"#);
+        assert!(r.description().contains("relax-rounds=4"));
+        assert!(listing().contains("relax-step=VALUE"));
+    }
+
+    #[test]
+    fn reject_invalid_settings_before_meshing() {
+        for arg in ["relax-step", "relax-step=1", "relax-step=inf", "relax-max=NaN", "relax-max=0.9",
+                    "relax-rounds=1.5", "relax-rounds=-1", "edge-bands=2", "unknown=2"] {
+            assert!(select(&[arg.into()], |_| None).is_err(), "{arg}");
+        }
+        assert!(select(&["relax-step=2".into(), "relax-step=3".into()], |_| None).is_err());
+        assert!(select(&[], |_| Some("-1".into())).is_err());
+    }
 
     #[test]
     fn names_are_unique_and_listed() {

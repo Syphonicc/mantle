@@ -463,6 +463,11 @@ impl RelaxStats {
     }
 }
 
+pub(crate) fn relax_configured(hc: &HexCore, lm: &mut LayerMesh) -> RelaxStats {
+    let r = crate::exp::relaxation().unwrap_or_default();
+    relax_first_height(hc, lm, r.step, r.max_factor, r.rounds)
+}
+
 /// Local first-height relaxation (layer "stopping" in the sense of advancing-layer meshers, without changing the topology): a layer cell whose base
 /// is warped by more than its height cannot be valid at the requested first height (thin cells over feature corners / thin trailing edges). The
 /// columns of invalid cells get their first height multiplied by `step` per round (their one-ring neighbours by `sqrt(step)`, so heights vary
@@ -1218,7 +1223,7 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
                 (0..nq).filter(|&q| sh.quads[q].iter().any(|&i| on.contains(&(i as usize)))).collect()
             };
             let area: f64 = qs.iter().map(|&q| wall_area(q, &lm.mesh.points)).sum();
-            let r = relax_first_height(hc, lm, 3.0, 1000.0, 8);
+            let r = relax_configured(hc, lm);
             st.relax_again = r.kept;
             st.sites.push(FallbackSite { at: centre(&qs, &lm.mesh.points), action: "straightened", quads: qs.len(), wall_area: area, layers: (0, 0), first_h: level_h(&qs, 1, &lm.mesh.points), flipped: false });
             changed_cells.extend(qs.iter().flat_map(|&q| (1..=n).map(move |k| first + q * n + (k - 1))));

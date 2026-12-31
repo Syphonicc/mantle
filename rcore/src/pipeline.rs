@@ -126,6 +126,23 @@ pub struct Summary {
     pub treated: Vec<crate::report::Treated>,
 }
 
+fn check_depth(level: u8, graded: bool) -> Result<(), String> {
+    // The graded shell needs one additional bit for doubled-lattice keys.
+    let limit = crate::octree::MAX_LEVEL - u8::from(graded);
+    if level > limit {
+        return Err(format!("refinement needs octree level {level}, maximum is {limit}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn refinement_must_fit_the_octree_lattice() {
+    assert!(check_depth(20, false).is_ok());
+    assert!(check_depth(21, false).is_err());
+    assert!(check_depth(19, true).is_ok());
+    assert!(check_depth(20, true).is_err());
+}
+
 /// Run the pipeline on `tris` and write the requested outputs under `out`.
 pub fn run(tris: &[Tri], spec: &MeshSpec, out: &Path) -> Result<Summary, String> {
     run_with(tris, spec, out, None)
@@ -193,6 +210,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         sf.tri_h = Some(th);
     }
     let t_sizing = t0.elapsed().as_secs_f64();
+    check_depth(lvl, opt.graded_shell)?;
     let oc = Octree::build_clipped(tris, spec.origin, spec.size, lvl, &sf, 0, spec.mode, Clip::Shell { delta });
     let t_octree = t0.elapsed().as_secs_f64();
     let viol = oc.balance_violations();
@@ -241,7 +259,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         _ => None,
     };
     let relax = match lm.as_mut() {
-        Some(l) if spec.relax_first => Some(crate::layerfix::relax_first_height(&hc, l, 3.0, 1000.0, 8)),
+        Some(l) if spec.relax_first => Some(crate::layerfix::relax_configured(&hc, l)),
         _ => None,
     };
     // Layer fallback (default since 22 Dec 2026; A/B: MANTLE_NO_FALLBACK): straighten / unfold / merge ladder for the cells still invalid, and
