@@ -1,0 +1,7 @@
+# name  wing_gen_v1.py args   (named wing set v1)
+rect0012   --naca 0012 --span 4.0 --chord 1.0 --taper 1.0 --sweep 0 --tip flat
+m6like     --naca 0010 --span 2.3926 --chord 0.8059 --taper 0.562 --sweep 30 --tip flat
+glider     --naca 4415 --span 4.0 --chord 0.3 --taper 0.45 --sweep 2 --dihedral 3 --twist -2 --tip round
+delta      --naca 0005 --span 1.6 --chord 1.4 --taper 0.05 --sweep 60 --tip flat
+winglet    --naca 2412 --span 2.4 --chord 0.8 --taper 0.5 --sweep 25 --tip winglet
+transport  --naca 23012 --te blunt --te-thick 0.005 --span 3.0 --chord 0.8 --taper 0.3 --sweep 30 --dihedral 5 --twist -3 --tip round
