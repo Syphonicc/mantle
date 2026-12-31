@@ -1347,6 +1347,86 @@ pub fn fallback(hc: &HexCore, lm: &mut LayerMesh, bvh: &Bvh, no_layers: &[(V3, f
     //     cells; no valid cell may become invalid. Pattern search per node, Gauss-Seidel sweeps; each group of points that shares no cell
     //     with another is kept only if the stack merges will leave it better (below). Fixes cells without merging them, so the layers
     //     stay. A/B: MANTLE_NO_NODE_RELAX
+    // 1b'. spikes: an interior column node far off the line through its neighbours below and above (wing2 y+1 tip fan: level-2 nodes
+    //     5e-3 sideways with layer steps of 1e-5, left by the build's untangle) inverts its cells, and neither the lateral-only relaxation
+    //     nor a merge repairs it. Such a node goes back onto that line (at its axial fraction, clamped); per column, kept only if its cells
+    //     have no more negative-volume and no more OpenFOAM-invalid cells. A/B: MANTLE_NO_SPIKE
+    if std::env::var_os("MANTLE_NO_SPIKE").is_none() {
+        let bq = bad_quads(lm);
+        let mut cols: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        for q in 0..nq {
+            if !bq[q].is_empty() {
+                for &i in &sh.quads[q] {
+                    cols.insert(i as usize);
+                }
+            }
+        }
+        let mut fixed = 0usize;
+        for &i in &cols {
+            if !own_col[i] {
+                continue;
+            }
+            let mut moves: Vec<(usize, V3, V3)> = Vec::new();
+            for k in 1..n {
+                let (a, p, b) = (lm.mesh.points[node(i, k - 1)], lm.mesh.points[node(i, k)], lm.mesh.points[node(i, k + 1)]);
+                let e = sub(b, a);
+                let l = norm(e);
+                if l <= 0.0 {
+                    continue;
+                }
+                let e = e.map(|x| x / l);
+                let t = dot3(sub(p, a), e);
+                let lat = norm(sub(sub(p, a), e.map(|x| x * t)));
+                if lat > 2.0 * l {
+                    let t = (t / l).clamp(0.1, 0.9);
+                    let np = [0, 1, 2].map(|d| a[d] + t * l * e[d]);
+                    moves.push((node(i, k), p, np));
+                }
+            }
+            if moves.is_empty() {
+                continue;
+            }
+            let mut cs: Vec<usize> = vq[i].iter().flat_map(|&q| (1..=n).map(move |k| cell(q as usize, k))).collect();
+            cs.sort_unstable();
+            cs.dedup();
+            let key = |m: &crate::cutmesh::CutMesh| -> (usize, usize) { (cs.iter().filter(|&&c| m.cell_volume(c) <= 0.0).count(), cs.iter().filter(|&&c| m.foam_cell_score(c) <= 0.0).count()) };
+            let was = key(&lm.mesh);
+            for &(p, _, np) in &moves {
+                lm.mesh.points[p] = np;
+            }
+            let now = key(&lm.mesh);
+            if now <= was && now != was {
+                fixed += moves.len();
+            } else {
+                for &(p, op, _) in &moves {
+                    lm.mesh.points[p] = op;
+                }
+            }
+        }
+        if std::env::var_os("MANTLE_DBG_FALLBACK").is_some() {
+            eprintln!("SPIKE nodes fixed {} bad {} -> {}", fixed, bq.iter().filter(|b| !b.is_empty()).count(), bad_quads(lm).iter().filter(|b| !b.is_empty()).count());
+        }
+    }
+    // debug (MANTLE_DBG_COLS="x,y,z,r"): bad quads near a point before the node relaxation, with their columns' nodes at levels 0..3
+    if let Some(v) = std::env::var("MANTLE_DBG_COLS").ok() {
+        let a: Vec<f64> = v.split(',').filter_map(|t| t.parse().ok()).collect();
+        if a.len() == 4 {
+            let bq = bad_quads(lm);
+            for q in 0..nq {
+                let c = centre(&[q], &lm.mesh.points);
+                if bq[q].is_empty() || norm(sub(c, [a[0], a[1], a[2]])) > a[3] {
+                    continue;
+                }
+                eprintln!("DBGQ {} bad {:?} flipped {} cell2 {} vol2 {:.3e}", q, bq[q], flipped(q, &lm.mesh.points), cell(q, 2), lm.mesh.cell_volume(cell(q, 2)));
+                for &i in &sh.quads[q] {
+                    let i = i as usize;
+                    let ids: Vec<usize> = (0..4.min(n + 1)).map(|k| node(i, k)).collect();
+                    let xs: Vec<String> = ids.iter().map(|&p| { let x = lm.mesh.points[p]; format!("({:.5},{:.5},{:.5})", x[0], x[1], x[2]) }).collect();
+                    eprintln!("   col {} ids {:?} {}", i, ids, xs.join(" "));
+                }
+            }
+        }
+    }
     if std::env::var_os("MANTLE_NO_NODE_RELAX").is_none() {
         let bq = bad_quads(lm);
         let badq: Vec<usize> = (0..nq).filter(|&q| !bq[q].is_empty()).collect();

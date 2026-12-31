@@ -1566,6 +1566,17 @@ fn fold_absorbs(sh: &crate::hexcore::ShellQuads, lm: &LayerMesh, n: usize) -> (u
                         simple_loop(ids) && cos_q(ids, &qq).is_none_or(|c| c > cos_min)
                     });
                     let cost = movers.len() as f64 * dist;
+                    if let Some(c) = std::env::var("MANTLE_DBG_FOLD").ok().and_then(|v| v.split(',').map(|x| x.parse::<f64>().ok()).collect::<Option<Vec<f64>>>()) {
+                        if c.len() == 4 && norm(sub(p[na as usize], [c[0], c[1], c[2]])) < c[3] {
+                            let worst = seen.iter().filter_map(|&qj| {
+                                let qq = sh.quads[qj as usize];
+                                let ids = qq.map(|v| if cur[v as usize] == na { nb } else { cur[v as usize] });
+                                if !simple_loop(ids) { return Some((qj, -9.0)); }
+                                cos_q(ids, &qq).map(|c| (qj, c))
+                            }).fold((0u32, 9.0f64), |m, x| if x.1 < m.1 { x } else { m });
+                            eprintln!("FOLDC q {} {}->{} movers {} dist {:.3e} elen {:.3e} ok {} worst q {} cos {:.3}", qi, na, nb, movers.len(), dist, elen, ok, worst.0, worst.1);
+                        }
+                    }
                     if ok && best.is_none_or(|x| cost < x.0) {
                         best = Some((cost, a, b));
                     }
@@ -2190,12 +2201,12 @@ fn edge_nodes(sh: &crate::hexcore::ShellQuads, cols: &mut [Col], feat: &Features
                 let mut moved = 0;
                 for &i in &order2 {
                     let mine = |v: &[usize; 4], o: &[Option<(usize, usize)>]| -> f64 { quad_cost_ov(v, &idx, o, &hits, &nodes, cols, sh) };
+                    let cur = edge_of(i, &ov);
+                    let near_corner = !feat.corners_near(cols[i].w, 2.0 * hmean).is_empty();
                     let base: f64 = qall[&i].iter().map(|v| mine(v, &ov)).sum();
                     if base <= 0.0 {
                         continue;
                     }
-                    let cur = edge_of(i, &ov);
-                    let near_corner = !feat.corners_near(cols[i].w, 2.0 * hmean).is_empty();
                     let tri3 = qall[&i].iter().any(|v| v.iter().filter_map(|&j| edge_of(j, &ov)).collect::<std::collections::BTreeSet<_>>().len() >= 3);
                     let reach = 0.25 * norm(sub(sh.pts[i], cols[i].w));
                     let mut best = (base, cur);
@@ -3720,6 +3731,20 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
     let cols: Vec<usize> = (0..nv).filter(|&v| active[v] && !frozen[v]).collect();
     let colors = color_columns(&cols, &vq, sh, nv);
     let ortho = exp_ortho();
+    let spike_guard = std::env::var_os("MANTLE_NO_SMOOTH_SPIKE").is_none();
+    let spike_k: f64 = std::env::var("MANTLE_SMOOTH_SPIKE_K").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    // lateral offset of node (i, k) from the line through (i, k-1) and (i, k+1), over their distance
+    let spike_off = |pts: &[V3], i: usize, k: usize| -> f64 {
+        let (a, p, b) = (pts[node(i, k - 1) as usize], pts[node(i, k) as usize], pts[node(i, k + 1) as usize]);
+        let e = sub(b, a);
+        let l = norm(e);
+        if l <= 0.0 {
+            return 0.0;
+        }
+        let ap = sub(p, a);
+        let t = dot(ap, e) / (l * l);
+        norm([ap[0] - t * e[0], ap[1] - t * e[1], ap[2] - t * e[2]]) / l
+    };
     let smooth_col = |pts: &mut [V3], i: usize| -> usize {
         let mut moved = 0;
             for k in 1..n {
@@ -3778,12 +3803,21 @@ fn smooth_layer_nodes(pts: &mut [V3], bvh: &Bvh, sh: &crate::hexcore::ShellQuads
                 }
             }
             let d_old = if k == 1 { bvh.closest(old).0 } else { 0.0 };
+            let off_old = if spike_guard { spike_off(pts, i, k) } else { 0.0 };
             let w0 = pts[node(i, 0) as usize];
             let c_old = norm(sub(old, w0));
             for w in [0.5, 0.25, 0.1] {
                 pts[pid] = [0, 1, 2].map(|d| old[d] + w * dv[d]);
                 // first node: keep its true wall distance (within 3 %)
                 if k == 1 && ((bvh.closest(pts[pid]).0 - d_old).abs() > 0.03 * d_old || (norm(sub(pts[pid], w0)) - c_old).abs() > 0.03 * c_old) {
+                    pts[pid] = old;
+                    continue;
+                }
+                // no spikes: an interior node may not end up further off the line through its neighbours below and above than 10x
+                // their distance (MANTLE_SMOOTH_SPIKE_K; 2 also stopped useful moves: wing2 y+1 then lifted 458 columns, 98.6 % on target) (a fan column at y+ = 1 has steps of ~1e-5 but shell neighbours ~1e-2 away, so one accepted move
+                // towards their mean put wing2's tip nodes 5e-3 sideways); a node already further off may only come closer.
+                // A/B: MANTLE_NO_SMOOTH_SPIKE
+                if spike_guard && spike_off(pts, i, k) > off_old.max(spike_k) {
                     pts[pid] = old;
                     continue;
                 }
