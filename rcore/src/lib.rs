@@ -55,6 +55,7 @@ pub mod shell;
 pub mod features;
 pub mod stl;
 pub mod sizing;
+pub mod halfplane;
 pub mod pipeline;
 pub mod quality;
 pub mod report;

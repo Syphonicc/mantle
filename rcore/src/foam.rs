@@ -1,8 +1,8 @@
-//! OpenFOAM polyMesh writer (ascii): points, faces, owner, neighbour, boundary (`wall`, `farfield`, optional `orphan`).
+//! OpenFOAM polyMesh writer (ascii): points, faces, owner, neighbour, boundary (`wall`, `farfield`, optional root and orphan).
 //! Internal faces are upper-triangular (owner < neighbour, sorted by owner then neighbour); boundary faces are grouped per
 //! patch; every face is oriented by the right-hand rule from owner to neighbour / out of the domain.
 
-use crate::cutmesh::{CutMesh, FARFIELD, INTERNAL, NONE, WALL};
+use crate::cutmesh::{CutMesh, FARFIELD, INTERNAL, NONE, ROOT, WALL};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -16,7 +16,7 @@ pub fn write_polymesh(m: &CutMesh, dir: &Path) -> std::io::Result<(usize, Vec<(&
     let nc = m.cells.len();
     // oriented copies: (owner, neighbour, face index, flip)
     let mut internal: Vec<(u32, u32, u32, bool)> = Vec::new();
-    let mut bnd: [Vec<(u32, u32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut bnd: [Vec<(u32, u32)>; 4] = Default::default();
     for (i, f) in m.faces.iter().enumerate() {
         match f.patch {
             INTERNAL => {
@@ -29,7 +29,8 @@ pub fn write_polymesh(m: &CutMesh, dir: &Path) -> std::io::Result<(usize, Vec<(&
             }
             WALL => bnd[0].push((f.owner, i as u32)),
             FARFIELD => bnd[1].push((f.owner, i as u32)),
-            _ => bnd[2].push((f.owner, i as u32)),
+            ROOT => bnd[2].push((f.owner, i as u32)),
+            _ => bnd[3].push((f.owner, i as u32)),
         }
     }
     internal.sort_unstable();
@@ -98,7 +99,10 @@ pub fn write_polymesh(m: &CutMesh, dir: &Path) -> std::io::Result<(usize, Vec<(&
 
     let mut patches: Vec<(&'static str, usize)> = vec![(m.patch_name, bnd[0].len()), ("farfield", bnd[1].len())];
     if !bnd[2].is_empty() {
-        patches.push(("orphan", bnd[2].len()));
+        patches.push(("root", bnd[2].len()));
+    }
+    if !bnd[3].is_empty() {
+        patches.push(("orphan", bnd[3].len()));
     }
     let mut w = BufWriter::new(std::fs::File::create(dir.join("boundary"))?);
     header(&mut w, "polyBoundaryMesh", "boundary", "")?;

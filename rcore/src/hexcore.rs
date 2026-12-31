@@ -89,6 +89,8 @@ fn sj_bin(s: f64) -> usize {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Keep the lower y rim fixed during smoothing in half-domain mode.
+    pub hold_lower_y: bool,
     /// offset-shell distance (must equal the octree's `Clip::Shell` delta)
     pub delta: f64,
     /// core margin: corners need `psi > gamma * h_leaf`
@@ -157,7 +159,7 @@ pub enum Untangler {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { delta: 0.0, gamma: 0.3, theta_max: 60.0, max_proj_h: 2.5, smooth_iters: 5, shell_centroid: 0, core_move: 0.0, max_rounds: 5, sj_remove: 0.0, max_removed_frac: 0.03, remove_all_incident: false, opt_sweeps: 30, opt_core: true, opt_ring: false, opt_init: true, opt_cap: 0.5, opt_min_step: 0.02, fillet: 0.0, fillet_k: 8.0, graded_shell: false, pillow_init: PillowInit::ClosestPoint, untangler: Untangler::Local }
+        Options { hold_lower_y: false, delta: 0.0, gamma: 0.3, theta_max: 60.0, max_proj_h: 2.5, smooth_iters: 5, shell_centroid: 0, core_move: 0.0, max_rounds: 5, sj_remove: 0.0, max_removed_frac: 0.03, remove_all_incident: false, opt_sweeps: 30, opt_core: true, opt_ring: false, opt_init: true, opt_cap: 0.5, opt_min_step: 0.02, fillet: 0.0, fillet_k: 8.0, graded_shell: false, pillow_init: PillowInit::ClosestPoint, untangler: Untangler::Local }
     }
 }
 
@@ -883,6 +885,7 @@ struct Asm<'a> {
 
 const T_CUBE: u8 = 0;
 const T_FAR: u8 = 1;
+const T_ROOT: u8 = 3;
 const T_SHELL: u8 = 2;
 
 impl Asm<'_> {
@@ -917,7 +920,7 @@ impl Asm<'_> {
             self.faces.push(Face { verts, owner: cell, neigh: NONE, patch: ORPHAN });
             return self.faces.len() as u32 - 1;
         }
-        let patch = if tag == T_FAR { FARFIELD } else { ORPHAN };
+        let patch = match tag { T_FAR => FARFIELD, T_ROOT => crate::cutmesh::ROOT, _ => ORPHAN };
         self.faces.push(Face { verts, owner: cell, neigh: NONE, patch });
         let f = self.faces.len() as u32 - 1;
         self.fmap.insert(key, f);
@@ -1164,6 +1167,9 @@ fn optimise(w: &Work, bvh: &Bvh, sf: &ShellField, bkeys: &[u64], hexq: &[[u32; 4
             let mut bestp = p[i];
             for f in [0.25, 0.5] {
                 p[i] = lim(i, add(x0[i], scale(sub(p[nbv + i], x0[i]), f)));
+                if opt.hold_lower_y && x0[i][1] == oc.origin[1] {
+                    p[i][1] = x0[i][1];
+                }
                 let sc = local_score(&p, &cells, npil, &inc[i]);
                 if better(sc, cur, opt.opt_cap) {
                     cur = sc;
@@ -1224,7 +1230,11 @@ fn optimise(w: &Work, bvh: &Bvh, sf: &ShellField, bkeys: &[u64], hexq: &[[u32; 4
                     }
                 }
                 let mut best: Option<(V3, (f64, f64, f64))> = None;
-                for c in cands {
+                for mut c in cands {
+                    // Keep the rim's normal coordinate while optimizing in-plane.
+                    if opt.hold_lower_y && v < 2 * nbv && oc.vertex_pos2(bkeys[v % nbv])[1] == oc.origin[1] {
+                        c[1] = old[1];
+                    }
                     p[v] = c;
                     let sc = local_score(&p, &cells, npil, &inc[v]);
                     if better(sc, best.map_or(cur, |b| b.1), opt.opt_cap) {
@@ -1559,6 +1569,8 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
         let t = Instant::now();
         let bkeys = g.keys.clone();
         let nbv = bkeys.len();
+        // Test the lattice key, before projection can pull a rim point away from the face.
+        let root = |i: usize| opt.hold_lower_y && oc.vertex_pos2(bkeys[i])[1] == oc.origin[1];
         st.core_boundary_verts = nbv;
         let mut xs: Vec<V3> = bkeys.iter().map(|&k| oc.vertex_pos2(k)).collect();
         let mut ps: Vec<V3> = g.tg.iter().map(|t| t.t).collect();
@@ -1634,6 +1646,7 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
         if !ff_pass {
         if opt.core_move > 0.0 {
             for i in 0..nbv {
+                if root(i) { continue; }
                 let (old, xo) = (local(i, &xs, &ps), xs[i]);
                 xs[i] = add(xo, scale(sub(ps[i], xo), opt.core_move));
                 if local(i, &xs, &ps) < old {
@@ -1662,6 +1675,7 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
                 project(&sf, avg).t
             });
             for i in 0..nbv {
+                if root(i) { continue; }
                 let (old, po) = (local(i, &xs, &ps), ps[i]);
                 ps[i] = cand[i];
                 let mut cur = local(i, &xs, &ps);
@@ -1704,6 +1718,7 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
             vs.sort_unstable();
             vs.dedup();
             for i in vs {
+                if root(i) { continue; }
                 let nl = norm(g.nrm[i]);
                 if nl < 1e-300 {
                     continue;
@@ -1746,7 +1761,7 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
             }
             for _ in 0..opt.shell_centroid {
                 let cand: Vec<Option<V3>> = par_map(&(0..nbv).collect::<Vec<usize>>(), |&i| {
-                    if unproj[i] || frozen[i] || inc[i].is_empty() {
+                    if root(i) || unproj[i] || frozen[i] || inc[i].is_empty() {
                         return None;
                     }
                     let (mut c, mut aw) = ([0.0; 3], 0.0);
@@ -1919,6 +1934,7 @@ pub fn build(oc: &Octree, tris: &[Tri], opt: &Options) -> HexCore {
                 let nb = w.neighbour(&l, a, s);
                 // (tag, quads of the face with a flag "boundary face of the core")
                 let (tag, quads): (u8, Vec<([[u32; 3]; 4], bool)>) = match nb {
+                    None if opt.hold_lower_y && a == 1 && s == 0 => (T_ROOT, vec![(lat, false)]),
                     None => (T_FAR, vec![(lat, false)]),
                     Some(x) if leaves[x].level > l.level => {
                         st.core_split_faces += 1;

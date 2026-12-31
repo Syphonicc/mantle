@@ -65,19 +65,25 @@ pub struct MeshSpec {
     pub fan_bend: bool,
     /// wall-defined sub-spokes in sharp-edge fans with sectors wider than this many degrees (`fanrefine`); `None` = off
     pub fan_refine: Option<f64>,
+    /// hold the open rim of the shell in the plane y = `root_plane` (`halfplane`); capture tolerance in units of h_surf
+    pub root_plane: Option<f64>,
+    pub root_tol: f64,
+    /// drop the layer-mesh cells that start on or beyond this corner (`halfplane::drop_outside`)
+    pub box_max: Option<[f64; 3]>,
     /// user regions (centre, radius) where the layers are removed (`--no-layers-at`, via the layer fallback)
     pub no_layers: Vec<([f64; 3], f64)>,
 }
 
 impl Default for MeshSpec {
     fn default() -> Self {
-        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new() }
+        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new(), root_plane: None, root_tol: 0.5, box_max: None }
     }
 }
 
 /// Result of one run: the full stats JSON (bench format) and the headline numbers.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
+    pub half_domain: Option<crate::halfplane::HalfDomain>,
     pub json: String,
     pub delta: f64,
     pub dy0: f64,
@@ -141,6 +147,14 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     let h_max = if spec.h_max.is_finite() { spec.h_max } else { spec.size };
     let delta = if spec.delta < 0.0 { 4.0 * h_surf } else { spec.delta };
     opt.delta = delta;
+    opt.hold_lower_y = spec.root_plane.is_some();
+    let tol = if opt.hold_lower_y { spec.root_tol * h_surf } else { 0.0 };
+    if spec.root_plane.is_some_and(|y| y != spec.origin[1] || !tol.is_finite() || tol <= 0.0) {
+        return Err("root plane must be the lower y face and capture tolerance must be positive".into());
+    }
+    if (opt.hold_lower_y || spec.box_max.is_some()) && nlayers == 0 {
+        return Err("half-domain options require at least one layer".into());
+    }
     let mut sf = SizeField::new(h_surf, spec.grade, h_max);
     let (mut lvl, mut curv) = (spec.lmax, None);
     if spec.curvature {
@@ -199,6 +213,10 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
 
     let t = Instant::now();
     let mut hc = hexcore::build(&oc, tris, &opt);
+    let mut half = crate::halfplane::HalfDomain {
+        plane: spec.root_plane, max: spec.box_max, tolerance: tol, ..Default::default()
+    };
+    let rim = spec.root_plane.map(|y| crate::halfplane::hold_core(&mut hc, y, tol, &mut half)).transpose()?;
     if (spec.fan_align.0 || spec.fan_align.1) && nlayers > 0 {
         let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
         let fa = crate::fanalign::align_fans(&mut hc, tris, ang, spec.fan_align.0, spec.fan_align.1);
@@ -247,7 +265,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     // Layer fallback (default since 22 Dec 2026; A/B: MANTLE_NO_FALLBACK): straighten / unfold / merge ladder for the cells still invalid, and
     // the `--no-layers-at` regions (`layerfix::fallback`)
     let fb_on = std::env::var_os("MANTLE_NO_FALLBACK").is_none() || crate::exp::on("layer-fallback");
-    let fallback = match lm.as_mut() {
+    let mut fallback = match lm.as_mut() {
         Some(l) if spec.relax_first && (fb_on || !spec.no_layers.is_empty()) => Some(crate::layerfix::fallback(&hc, l, &crate::bvh::Bvh::new(tris), &spec.no_layers)),
         _ => None,
     };
@@ -278,6 +296,35 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         let fr = crate::fanrefine::refine_fans(&hc, l, md);
         eprintln!("fan_refine {}", fr.json());
     }
+    let mut n_core = hc.stats.core_cells;
+    let mut n_pillow = hc.stats.pillow_hexes;
+    let half_domain = if spec.root_plane.is_some() || spec.box_max.is_some() {
+        let l = lm.as_mut().ok_or("half-domain options require layers")?;
+        if let (Some(y), Some(edges)) = (spec.root_plane, &rim) {
+            crate::halfplane::hold_mesh(l, edges, y, tol, &mut half)?;
+        }
+        let start = l.mesh.cells.len() - l.cell_layer.len();
+        n_core = n_core.min(start);
+        n_pillow = start - n_core;
+        if let Some(max) = spec.box_max {
+            let ids = crate::halfplane::drop_outside(l, max, 1e-10 * spec.size)?;
+            let retained = |&id: &&u32| *id != crate::cutmesh::NONE;
+            half.dropped = ids.len() - l.mesh.cells.len();
+            n_pillow = ids[n_core..start].iter().filter(retained).count();
+            n_core = ids[..n_core].iter().filter(retained).count();
+            if let Some(f) = &mut fallback {
+                f.cells = f.cells.iter().map(|&c| ids[c as usize]).filter(|&id| id != crate::cutmesh::NONE).collect();
+            }
+        }
+        if spec.root_plane.is_some() {
+            crate::halfplane::check_root(&l.mesh, &mut half);
+        }
+        std::fs::create_dir_all(out).map_err(io)?;
+        std::fs::write(out.join("root-hold.json"), half.json()).map_err(io)?;
+        Some(half)
+    } else {
+        None
+    };
     let t_layers = t.elapsed().as_secs_f64();
     let (m, s) = (lm.as_ref().map_or(&hc.mesh, |l| &l.mesh), &hc.stats);
 
@@ -306,14 +353,14 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     let t_foam = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let lbad: &[([f64; 3], usize, f64)] = lm.as_ref().map_or(&[], |l| &l.stats.bad_cells);
-    let mesh = crate::report::analyze_mesh(m, &crate::report::Locate { tris, geom, h_surf, delta, nlayers, growth: lm.as_ref().map_or(growth, |l| 0.5 * (l.stats.growth_min + l.stats.growth_max)), n_core: s.core_cells, n_pillow: s.pillow_hexes, layer_bad: lbad, cell_layer: lm.as_ref().map_or(&[], |l| &l.cell_layer) });
+    let mesh = crate::report::analyze_mesh(m, &crate::report::Locate { tris, geom, h_surf, delta, nlayers, growth: lm.as_ref().map_or(growth, |l| 0.5 * (l.stats.growth_min + l.stats.growth_max)), n_core, n_pillow, layer_bad: lbad, cell_layer: lm.as_ref().map_or(&[], |l| &l.cell_layer) });
     if spec.write_foam {
         crate::report::write_cellset(out, &mesh.bad_cells).map_err(io)?;
     }
     // places changed by the layer fallback, described like the issue clusters
     let treated: Vec<crate::report::Treated> = match &fallback {
         Some(f) if !f.sites.is_empty() => {
-            let loc = crate::report::Locate { tris, geom, h_surf, delta, nlayers, growth, n_core: s.core_cells, n_pillow: s.pillow_hexes, layer_bad: &[], cell_layer: &[] };
+            let loc = crate::report::Locate { tris, geom, h_surf, delta, nlayers, growth, n_core, n_pillow, layer_bad: &[], cell_layer: &[] };
             let at: Vec<[f64; 3]> = f.sites.iter().map(|x| x.at).collect();
             let d = crate::report::describe_points(&at, &loc);
             let dy0v = lm.as_ref().map_or(1.0, |l| l.stats.dy0).max(1e-300);
@@ -382,7 +429,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     let h = |a: &[usize; 5]| format!("[{}, {}, {}, {}, {}]", a[0], a[1], a[2], a[3], a[4]);
     let json = format!(
         "{{\"leaves\": {}, \"balance_violations\": {}, \"delta\": {}, \"gamma\": {}, \"theta_max\": {}, \"core_initial\": {}, \"core_cells\": {}, \"removed_margin\": {}, \"removed_nonfluid\": {}, \"removed_nonmanifold\": {}, \"removed_hanging\": {}, \"removed_split\": {}, \"removed_normal\": {}, \"added_fill\": {}, \"removed_jacobian\": {}, \"rounds\": {}, \"post_rounds\": {}, \"budget_hit\": {}, \"unprojected\": {}, \"ray_targets\": {}, \"smooth_ray_moves\": {}, \"manifold_iters\": {}, \"core_boundary_quads\": {}, \"core_boundary_verts\": {}, \"open_edges\": {}, \"nonmanifold_edges_final\": {}, \"nonmanifold_verts_final\": {}, \"normal_violations_final\": {}, \"jacobian_violations_final\": {}, \"pillow_hexes\": {}, \"core_hex\": {}, \"core_poly\": {}, \"core_split_faces\": {}, \"sj_min_before\": {:e}, \"sj_min_after\": {:e}, \"sj_mean\": {:.6}, \"n_sj_below_0p2\": {}, \"n_sj_below_0\": {}, \"sj_hist_before\": {}, \"sj_hist_after\": {}, \"max_proj_dist_over_h\": {:.4}, \"smooth_accepted\": {}, \"smooth_rejected\": {}, \"core_move_rejected\": {}, \"cells\": {}, \"hex_cells\": {}, \"poly_cells\": {}, \"orphan_faces\": {}, \"nonmanifold_faces\": {}, \"nonpositive_cells\": {}, \"min_vol_ratio\": {:e}, \"volume\": {:.15e}, \"n_points\": {}, \"n_faces\": {}, \"n_internal_faces\": {}, \"patches\": {{{}}}, \"su2\": {{\"tet\": {}, \"hex\": {}, \"prism\": {}, \"pyramid\": {}, \"points\": {}, \"shell_elems\": {}, \"farfield_elems\": {}, \"hex_decomposed\": {}, \"quads_split\": {}, \"nonpositive\": {}}}, \"t_octree\": {:.3}, \"t_hexcore\": {:.3}, \"t_core\": {:.3}, \"t_manifold\": {:.3}, \"t_normal\": {:.3}, \"t_pillow\": {:.3}, \"t_smooth\": {:.3}, \"t_assemble\": {:.3}, \"t_foam\": {:.3}, \"t_su2\": {:.3}, \"t_total\": {:.3}{}}}",
-        s.leaves, viol, delta, opt.gamma, opt.theta_max, s.core_initial, s.core_cells, s.removed_margin, s.removed_nonfluid, s.removed_nonmanifold, s.removed_hanging, s.removed_split, s.removed_normal, s.added_fill, s.removed_jacobian, s.rounds, s.post_rounds, s.budget_hit, s.unprojected, s.ray_targets, s.smooth_ray_moves, s.manifold_iters, s.core_boundary_quads, s.core_boundary_verts, s.open_edges, s.nonmanifold_edges_final, s.nonmanifold_verts_final, s.normal_violations_final, s.jacobian_violations_final, s.pillow_hexes, s.core_hex, s.core_poly, s.core_split_faces, s.sj_min_before, s.sj_min_after, s.sj_mean, s.n_sj_below_0p2, s.n_sj_below_0, h(&s.sj_hist_before), h(&s.sj_hist_after), s.max_proj_dist_over_h, s.smooth_accepted, s.smooth_rejected, s.core_move_rejected,
+        s.leaves, viol, delta, opt.gamma, opt.theta_max, s.core_initial, n_core, s.removed_margin, s.removed_nonfluid, s.removed_nonmanifold, s.removed_hanging, s.removed_split, s.removed_normal, s.added_fill, s.removed_jacobian, s.rounds, s.post_rounds, s.budget_hit, s.unprojected, s.ray_targets, s.smooth_ray_moves, s.manifold_iters, s.core_boundary_quads, s.core_boundary_verts, s.open_edges, s.nonmanifold_edges_final, s.nonmanifold_verts_final, s.normal_violations_final, s.jacobian_violations_final, n_pillow, s.core_hex, s.core_poly, s.core_split_faces, s.sj_min_before, s.sj_min_after, s.sj_mean, s.n_sj_below_0p2, s.n_sj_below_0, h(&s.sj_hist_before), h(&s.sj_hist_after), s.max_proj_dist_over_h, s.smooth_accepted, s.smooth_rejected, s.core_move_rejected,
         m.cells.len(), m.stats.hex_cells, m.stats.poly_cells, m.stats.orphan_faces, m.stats.nonmanifold_faces, m.stats.n_nonpositive_cells, m.stats.min_vol_ratio, m.stats.volume, m.points.len(), m.faces.len(), ni, pj.join(", "),
         s2.n_tet, s2.n_hex, s2.n_prism, s2.n_pyramid, s2.n_points, s2.n_wall_elems, s2.n_far_elems, s2.hex_decomposed, s2.quads_split, s2.nonpositive,
         t_octree, t_hexcore, s.t_core, s.t_manifold, s.t_normal, s.t_pillow, s.t_smooth, s.t_assemble, t_foam, t_su2, t0.elapsed().as_secs_f64(), ext
@@ -402,9 +449,10 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         // from the final geometry (layer post-passes move points after assembly)
         nonpositive_cells: mesh.metrics.n_neg_vol,
         orphan_faces: m.stats.orphan_faces,
-        core_cells: s.core_cells,
-        pillow_hexes: s.pillow_hexes,
-        layer_cells: ls.map_or(0, |l| l.hex + l.prism + l.pyramid + l.poly),
+        core_cells: n_core,
+        pillow_hexes: n_pillow,
+        layer_cells: if half_domain.is_some() { m.cells.len() - n_core - n_pillow } else { ls.map_or(0, |l| l.hex + l.prism + l.pyramid + l.poly) },
+        half_domain,
         layer_nonpositive: ls.map_or(0, |l| l.n_nonpositive),
         folds: ls.map_or([0; 3], |l| [l.folded_before, l.fold_merges, l.folded_after]),
         layer_sj_min: ls.map_or(f64::NAN, |l| l.sj_min),

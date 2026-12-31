@@ -31,6 +31,7 @@ pub const INTERNAL: u8 = 0;
 pub const WALL: u8 = 1;
 pub const FARFIELD: u8 = 2;
 pub const ORPHAN: u8 = 3;
+pub const ROOT: u8 = 4;
 
 #[derive(Default)]
 pub struct Fx(u64);

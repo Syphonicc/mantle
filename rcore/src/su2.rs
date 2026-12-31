@@ -13,7 +13,7 @@
 //!   polyhedron). Surface elements are written with the normal pointing INTO the fluid domain (SU2 convention, found
 //!   empirically: outward-oriented elements make SU2_CFD report re-orientation of every surface element).
 
-use crate::cutmesh::{CutMesh, FARFIELD, ORPHAN, WALL};
+use crate::cutmesh::{CutMesh, FARFIELD, ORPHAN, ROOT, WALL};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -582,12 +582,13 @@ pub fn write_su2(m: &CutMesh, path: &Path) -> std::io::Result<Su2Stats> {
         }
     }
     // boundary elements
-    let mut marks: [Vec<(u8, [u32; 4])>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut marks: [Vec<(u8, [u32; 4])>; 4] = Default::default();
     for (fi, f) in m.faces.iter().enumerate() {
         let k = match f.patch {
             WALL => 0,
             FARFIELD => 1,
             ORPHAN => 2,
+            ROOT => 3,
             _ => continue,
         };
         let v = &f.verts;
@@ -625,10 +626,11 @@ pub fn write_su2(m: &CutMesh, path: &Path) -> std::io::Result<Su2Stats> {
     for (i, p) in pts.iter().enumerate() {
         writeln!(w, "{:.16e} {:.16e} {:.16e} {i}", p[0], p[1], p[2])?;
     }
-    let names = [m.patch_name, "farfield", "orphan"];
-    let nm = if marks[2].is_empty() { 2 } else { 3 };
+    let names = [m.patch_name, "farfield", "orphan", "root"];
+    let nm = 2 + marks[2..].iter().filter(|v| !v.is_empty()).count();
     writeln!(w, "NMARK= {nm}")?;
-    for k in 0..nm {
+    for k in 0..names.len() {
+        if k >= 2 && marks[k].is_empty() { continue; }
         writeln!(w, "MARKER_TAG= {}\nMARKER_ELEMS= {}", names[k], marks[k].len())?;
         for (ty, e) in &marks[k] {
             if *ty == 5 {
