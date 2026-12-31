@@ -674,7 +674,7 @@ def build(args, bodies=None):
             qt = Quadtree(-D / 2, -D / 2 + 0.5 * (bb0[1] + bb1[1]), D, args.lmax)
         hmin = qt.h(args.lmax)
         # base refinement
-        for _ in range(args.lmin): 
+        for _ in range(args.lmin):
             for key in list(qt.leaves): qt.split(key)
         for l in range(args.lmin, args.lmax):
             keys = [k for k in qt.leaves if k[0] == l]
@@ -746,7 +746,7 @@ def build(args, bodies=None):
             ids = [vid[ik] for ik in pg]
             vals = [pv[i] for i in ids]
             if all(v > 0 for v in vals): cells_bulk.append(ids); continue
-            if all(v <= 0 for v in vals): 
+            if all(v <= 0 for v in vals):
                 if all(v < 0 for v in vals) or True: continue
             # clip
             out = []; entries = []
@@ -755,7 +755,7 @@ def build(args, bodies=None):
                 u, v = ids[k], ids[(k + 1) % n]; pa, pb = pv[u], pv[v]
                 if pa >= 0: out.append(u)
                 if (pa > 0 and pb < 0) or (pa < 0 and pb > 0):
-                    c = cut(u, v); 
+                    c = cut(u, v);
                     if pa < 0: entries.append(len(out))
                     out.append(c)
             if len(entries) >= 2:
@@ -920,7 +920,7 @@ def build(args, bodies=None):
             p = p + dirw * min(0.5 * hg, 0.25 * d[0]); path.append(p.copy())
             for it in range(20000):
                 g = np.array([interp(gphi_x, p), interp(gphi_y, p)]); gn = np.linalg.norm(g)
-                if gn < 1e-12: 
+                if gn < 1e-12:
                     d, q, k = imp.nearest(p[None]); g = (p - q[0]); gn = np.linalg.norm(g) + 1e-300
                 step = -g / gn * (0.5 * hg)
                 pn = p + step
