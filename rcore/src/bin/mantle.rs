@@ -22,6 +22,9 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --h-surf H           surface cell size (default bbox length / preset divisor)
   --farfield F         domain side = F * bbox length, cube centred on the body (default 5)
   --level L            octree depth (default: smallest with side/2^L <= h_surf)
+  --domain-size S      exact cube side (requires --level, overrides --farfield)
+  --domain-origin X,Y,Z lower corner of the cube (requires --domain-size, default centred on the body)
+  --grade G --h-max H --repair-sj R      bulk size gradation (default 0.25), largest cell (default none), layer repair threshold (default 0.05)
   --fillet F           shell fillet radius at concave creases, in units of delta (default 1.0; 0 = plain offset)
   --feature-angle DEG  sharp-edge threshold (default 60): edges turning more get multiple layer directions (fans); smoother facet edges get smoothed
                        normals. 60 deg keeps the first cell's scaled Jacobian >= cos(30 deg) = 0.87 where an edge is smoothed
@@ -99,12 +102,17 @@ struct Cli {
     json: bool,
     force: bool,
     report_only: bool,
+    grade: f64,
+    h_max: f64,
+    repair_sj: f64,
+    domain_origin: Option<[f64; 3]>,
+    domain_size: Option<f64>,
     exps: Vec<String>,
     list_exp: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new(), curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, exps: Vec::new(), list_exp: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new(), curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, exps: Vec::new(), list_exp: false, grade: 0.25, h_max: f64::INFINITY, repair_sj: 0.05, domain_origin: None, domain_size: None };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -149,6 +157,11 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--json" => c.json = true,
             "--force" => c.force = true,
             "--report-only" => c.report_only = true,
+            "--grade" => c.grade = num(val("G")?, a)?,
+            "--h-max" => c.h_max = num(val("H")?, a)?,
+            "--repair-sj" => c.repair_sj = val("R")?.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)).ok_or("--repair-sj: expected 0..=1")?,
+            "--domain-size" => c.domain_size = Some(num(val("S")?, a)?),
+            "--domain-origin" => c.domain_origin = Some(triple(&val("X,Y,Z")?, a)?),
             "--no-layers-at" => {
                 let v: Vec<f64> = val("x,y,z,r")?.split(',').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().map_err(|_| "--no-layers-at: need x,y,z,r".to_string())?;
                 if v.len() != 4 || !v.iter().all(|x| x.is_finite()) || v[3] <= 0.0 {
@@ -172,6 +185,12 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
     }
     if !have_in || (!have_out && !c.report_only) {
         return Err("need INPUT.stl and -o CASE_DIR (see --help)".into());
+    }
+    if c.domain_origin.is_some() && c.domain_size.is_none() {
+        return Err("--domain-origin requires --domain-size".into());
+    }
+    if c.domain_size.is_some() && c.level.is_none() {
+        return Err("--domain-size requires --level to fix the octree spacing".into());
     }
     if !c.su2 && !c.foam {
         return Err("--su2-only and --foam-only are mutually exclusive".into());
@@ -310,6 +329,38 @@ fn t(x: f64) -> String {
     format!("{x:.2}s")
 }
 
+fn check_domain(origin: V3, side: f64, lo: V3, hi: V3, delta: f64) -> Result<(), String> {
+    for (d, axis) in ["x", "y", "z"].iter().enumerate() {
+        let end = origin[d] + side;
+        if !end.is_finite() || end <= origin[d] {
+            return Err(format!("invalid {axis} extent for --domain-origin and --domain-size"));
+        }
+        let lower = lo[d] - origin[d];
+        let upper = end - hi[d];
+        for (face, gap) in [("min", lower), ("max", upper)] {
+            if gap < delta && delta - gap > 1e-12 * delta {
+                return Err(format!("explicit domain must enclose the body plus delta: {axis}{face} clearance {gap:e}, need {delta:e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn domain_fields(spec: &MeshSpec) -> String {
+    let spacing = spec.size / (1u64 << spec.lmax) as f64;
+    let mut fields = format!("\"domain_origin\": {:?}, \"level_spacing\": {spacing:e}", spec.origin);
+    if spec.grade != 0.25 {
+        fields += &format!(", \"grade\": {}", spec.grade);
+    }
+    if spec.h_max.is_finite() {
+        fields += &format!(", \"h_max\": {}", spec.h_max);
+    }
+    if spec.repair_sj != 0.05 {
+        fields += &format!(", \"repair_sj\": {}", spec.repair_sj);
+    }
+    fields
+}
+
 fn run(c: &Cli) -> Result<(), String> {
     let tris = stl::read(&c.input)?;
     let geom = checks::analyze(&tris, c.angle);
@@ -363,6 +414,17 @@ fn run(c: &Cli) -> Result<(), String> {
     } else if c.delta.is_some() && c.h_surf.is_some() && delta < 2.0 * h_surf && !c.quiet && !c.json {
         eprintln!("warning: delta {delta:.3e} < 2 x h_surf {h_surf:.3e}: the layer shell is thinner than two surface cells; expect a poor hex core / pillow layer");
     }
+    let mut side = c.domain_size.unwrap_or(c.farfield * lb);
+    let level = c.level.unwrap_or_else(|| (side / h_surf).log2().ceil().clamp(1.0, 16.0) as u8);
+    if c.level.is_none() {
+        // the finest octree cell is exactly h_surf (the domain grows to h_surf 2^level >= the requested far field): a thin body with a shell several
+        // cells thick (delta / cell > 2) folds at its trailing edge, which a cell size drifting below h_surf with the level rounding caused
+        side = h_surf * (1u64 << level) as f64;
+    }
+    let origin = c.domain_origin.unwrap_or_else(|| [0, 1, 2].map(|d| 0.5 * (lo[d] + hi[d]) - side / 2.0));
+    if c.domain_size.is_some() {
+        check_domain(origin, side, lo, hi, delta)?;
+    }
     let sizing = checks::sizing_findings(&geom, &tris, h_surf, delta);
     if c.report_only {
         let md = report::input_markdown(&input, &geom, Some(&sizing));
@@ -376,17 +438,16 @@ fn run(c: &Cli) -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut side = c.farfield * lb;
-    let level = c.level.unwrap_or_else(|| (side / h_surf).log2().ceil().clamp(1.0, 16.0) as u8);
-    if c.level.is_none() {
-        // the finest octree cell is exactly h_surf (the domain grows to h_surf 2^level >= the requested far field): a thin body with a shell several
-        // cells thick (delta / cell > 2) folds at its trailing edge, which a cell size drifting below h_surf with the level rounding caused
-        side = h_surf * (1u64 << level) as f64;
-    }
-    let ctr: Vec<f64> = (0..3).map(|k| 0.5 * (lo[k] + hi[k])).collect();
     let dy0_req = c.dy0.or_else(|| c.yplus.zip(c.re).map(|(y, re)| y * lb * (2.0 / (0.026 * re.powf(-1.0 / 7.0))).sqrt() / re));
     let mut n = c.layers.unwrap_or(12);
     let mut note = cap.clone();
+    if c.domain_size.is_some() {
+        if !note.is_empty() {
+            note += "; ";
+        }
+        let spacing = side / (1u64 << level) as f64;
+        note += &format!("domain origin {origin:?}, side {side:e}, level spacing {spacing:e}");
+    }
     if let Some(d) = dy0_req {
         if d >= delta {
             return Err(format!("first cell {d:.3e} >= delta {delta:.3e}: increase --delta or reduce y+/dy0"));
@@ -410,11 +471,13 @@ fn run(c: &Cli) -> Result<(), String> {
         eprintln!("note: {note}");
     }
     let spec = MeshSpec {
-        origin: [ctr[0] - side / 2.0, ctr[1] - side / 2.0, ctr[2] - side / 2.0],
+        origin,
         size: side,
         lmax: level,
         h_surf,
-        grade: 0.25,
+        grade: c.grade,
+        h_max: c.h_max,
+        repair_sj: c.repair_sj,
         delta,
         opt: Options { fillet: c.fillet, graded_shell: c.graded, pillow_init: c.pillow_init, untangler: c.untangler, shell_centroid: c.shell_centroid, ..Options::default() },
         nlayers: n,
@@ -486,7 +549,7 @@ fn run(c: &Cli) -> Result<(), String> {
         "{{\"experimental\": {}, \"input\": \"{}\", \"n_tris\": {}, \"bbox\": [[{:e}, {:e}, {:e}], [{:e}, {:e}, {:e}]], \"length\": {:e}, \"preset\": \"{}\", \"h_surf\": {:e}, \"delta\": {:e}, \"dy0\": {:e}, \"layers\": {}, \"growth\": {}, \"fillet\": {}, \"level\": {}, \"domain_side\": {:e}, \"cells\": {}, \"hex\": {}, \"poly\": {}, \"prism\": {}, \"pyramid\": {}, \"n_points\": {}, \"nonpositive_cells\": {}, \"orphan_faces\": {}, \"layer_nonpositive\": {}, \"layer_sj_min\": {:e}, \"core_sj_min\": {:e}, \"first_cell\": [{:e}, {:e}, {:e}], \"t\": {{\"octree\": {:.3}, \"hexcore\": {:.3}, \"layers\": {:.3}, \"foam\": {:.3}, \"su2\": {:.3}, \"total\": {:.3}}}, \"verdict\": \"{}\", \"curvature\": {}, \"leaves_per_level\": {:?}, \"pipeline\": ",
         exp_json, c.input.display().to_string().replace('\\', "/").replace('"', "'"), tris.len(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], lb, c.preset, h_surf, delta, r.dy0, n, c.growth, c.fillet, level, side, r.cells, r.hex_cells, r.poly_cells, r.n_prism, r.n_pyramid, r.n_points, r.nonpositive_cells, r.orphan_faces, r.layer_nonpositive, r.layer_sj_min, r.sj_min_core, r.first_min, r.first_median, r.first_max, r.t_octree, r.t_hexcore, r.t_layers, r.t_foam, r.t_su2, r.t_total, verdict.replace('"', "'"), curv_json, r.leaves_per_level
     );
-    let json = format!("{hdr}{}, {}}}\n", r.json, report::json_fields(&full));
+    let json = format!("{hdr}{}, {}, {}}}\n", r.json, domain_fields(&spec), report::json_fields(&full));
     std::fs::write(c.out.join("mantle_summary.json"), &json).map_err(|e| e.to_string())?;
     if c.json {
         print!("{json}");
@@ -521,6 +584,14 @@ fn print_text(c: &Cli, r: &Summary, nt: usize, lo: [f64; 3], hi: [f64; 3], g: [f
     println!("output     {}", Path::new(&c.out).display());
 }
 
+fn triple(v: &str, option: &str) -> Result<[f64; 3], String> {
+    let x: Vec<f64> = v.split(',').filter_map(|x| x.parse::<f64>().ok().filter(|x| x.is_finite())).collect();
+    match (x.as_slice(), v.split(',').count()) {
+        (&[a, b, c], 3) => Ok([a, b, c]),
+        _ => Err(format!("{option}: need X,Y,Z, got '{v}'")),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
@@ -535,6 +606,57 @@ fn main() {
         Err(e) => {
             eprintln!("mantle: {e}");
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_domain_args() {
+        let args = ["input.stl", "-o", "case", "--domain-origin", "-2,-1,0",
+                    "--domain-size", "4", "--level", "6", "--grade", "0.5", "--h-max", "0.25",
+                    "--repair-sj", "0"].map(String::from);
+        let c = parse_args(&args).unwrap().unwrap();
+        assert_eq!(c.domain_origin, Some([-2.0, -1.0, 0.0]));
+        assert_eq!(c.domain_size, Some(4.0));
+        assert_eq!(c.grade, 0.5);
+        assert_eq!(c.h_max, 0.25);
+        assert_eq!(c.repair_sj, 0.0);
+    }
+
+    #[test]
+    fn checks_shell_clearance_on_every_face() {
+        let check = |o| check_domain(o, 2.0, [0.0; 3], [1.0; 3], 0.5);
+        assert!(check([-0.5; 3]).is_ok());
+        for d in 0..3 {
+            for x in [-0.49, -0.51] {
+                let mut o = [-0.5; 3];
+                o[d] = x;
+                assert!(check(o).unwrap_err().contains("clearance"));
+            }
+        }
+    }
+
+    #[test]
+    fn summary_records_effective_domain_and_overrides() {
+        let spec = MeshSpec { origin: [-1.0; 3], size: 4.0, lmax: 6, grade: 0.5, h_max: 0.25, repair_sj: 0.0, ..MeshSpec::default() };
+        let fields = domain_fields(&spec);
+        for item in ["\"domain_origin\": [-1.0, -1.0, -1.0]", "\"level_spacing\": 6.25e-2", "\"grade\": 0.5", "\"h_max\": 0.25", "\"repair_sj\": 0"] {
+            assert!(fields.contains(item), "{fields}");
+        }
+        assert!(!domain_fields(&MeshSpec::default()).contains("h_max"));
+    }
+
+    #[test]
+    fn rejects_bad_domain_args() {
+        for (flag, value) in [("--domain-origin", "0,1"), ("--domain-size", "-1"),
+                              ("--domain-origin", "0,1,2"), ("--domain-size", "4"),
+                              ("--repair-sj", "NaN"), ("--repair-sj", "-1"), ("--repair-sj", "1.01")] {
+            let args = ["input.stl", "-o", "case", flag, value].map(String::from);
+            assert!(parse_args(&args).is_err());
         }
     }
 }
