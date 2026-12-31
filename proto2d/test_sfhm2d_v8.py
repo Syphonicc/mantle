@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from sfhm2d_v8 import load_bodies
+
 HERE = Path(__file__).resolve().parent
 FILES = ['constant/polyMesh/' + n for n in ('points', 'faces', 'owner', 'neighbour', 'boundary')] + \
         ['system/' + n for n in ('controlDict', 'fvSchemes', 'fvSolution')]
@@ -54,6 +56,25 @@ class V8(unittest.TestCase):
         self.assertGreater(min(patches['left'][1], patches['right'][1]), 0)
         self.assertEqual(patches['sym'][1], 2 * json.loads((case / 'sfhm_info.json').read_text())['n_cells'])
         self.assertIn('patches (left right)', (case / 'system/controlDict').read_text())
+
+    def test_valid_closed_loop(self):
+        path = self.tmp / 'loop.dat'
+        path.write_text('triangle\n3 3\n4 3\n4 4\n3 3\n')
+        np.testing.assert_array_equal(load_bodies(f'foil={path}')['foil'], [[3, 3], [4, 3], [4, 4]])
+
+    def test_rejects_invalid_bodies(self):
+        path = self.tmp / 'bad.dat'
+        for data, message in [
+            ('3. 3.\n\n0 0\n0.5 0.1\n1 0\n\n0 0\n0.5 -0.1\n1 0', 'Lednicer'),
+            ('0 0\n1 0\n0 0', 'three distinct'),
+            ('0 0', 'three distinct'),
+            ('0 0\nnan 1\n1 0', 'finite x y'),
+            ('1\n2\n3', 'finite x y'),
+        ]:
+            with self.subTest(data=data):
+                path.write_text('title\n' + data + '\n')
+                with self.assertRaisesRegex(ValueError, message):
+                    load_bodies(f'foil={path}')
 
     def test_rejects_patch_collision(self):
         spec = f"inlet={self.body_file('inlet', 0.0, 0.2)}"

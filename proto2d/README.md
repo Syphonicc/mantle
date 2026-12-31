@@ -33,6 +33,14 @@ python3 sfhm2d_v8.py --geom main=main.dat,flap=flap.dat --bounds -8 12 -6 6 --do
     --body-patches --farfield-patch inout --sides symmetry --out runs/v8/two_element
 python3 test_sfhm2d_v8.py
 ```
-Body files contain a title line followed by x y coordinates of a closed loop.
-One wall patch per body and a merged far-field patch are optional. The SU2 writer
-retains its original wall/farfield markers and rejects those two patch switches.
+Use a Selig-style title line followed by one loop of finite x y coordinates.
+Each body needs at least three distinct points. Repeating the first point at
+the end is optional. Convert Lednicer files to a single loop first.
+
+With `--body-patches` each body gets its own wall. A merged `--farfield-patch`
+combines inflow and outflow, so use a mixed condition such as `freestream` or
+`inletOutlet`. The default `--sides empty` keeps the case 2D. Selecting
+`--sides symmetry` creates a one-cell-thick 3D case.
+
+The SU2 writer retains its original wall/farfield markers and rejects
+`--body-patches` and `--farfield-patch`.

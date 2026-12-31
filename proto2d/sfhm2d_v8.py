@@ -92,7 +92,7 @@ def _dedupe(polys, tol=1e-12):
 
 def geometry(name):
     if "=" in name:
-        return _dedupe([(pts, True) for pts in load_bodies(name).values()])
+        return [(pts, True) for pts in load_bodies(name).values()]
     return _dedupe(_geometry(name))
 
 def load_bodies(spec):
@@ -102,7 +102,19 @@ def load_bodies(spec):
         name, path = item.split("=", 1)
         if not name.isidentifier() or name in bodies:
             raise ValueError(f"bad or repeated body name: {name!r}")
-        bodies[name] = np.loadtxt(path, skiprows=1)[:, :2]
+        pts = np.loadtxt(path, skiprows=1, ndmin=2)
+        if pts.shape[1] != 2 or not np.isfinite(pts).all():
+            raise ValueError(f"{path}: expected finite x y coordinate pairs after the title")
+        # Lednicer lists separate upper and lower surfaces after their point counts.
+        # Check the row total too, since an ordinary loop can start at integer coordinates.
+        upper, lower = pts[0]
+        if (upper.is_integer() and lower.is_integer() and min(upper, lower) >= 2
+                and upper + lower == len(pts) - 1):
+            raise ValueError(f"{path}: Lednicer point counts detected, use one Selig-format loop")
+        pts = _dedupe([(pts, True)])[0][0]
+        if len(np.unique(pts, axis=0)) < 3:
+            raise ValueError(f"{path}: a body needs at least three distinct points")
+        bodies[name] = pts
     return bodies
 
 def _geometry(name):
@@ -570,9 +582,11 @@ def root_counts(bounds, side):
 # ----------------------------------------------------------------------------
 # main mesher
 # ----------------------------------------------------------------------------
-def build(args):
+def build(args, bodies=None):
     T = {}; t0 = time.time()
-    polys = geometry(args.geom)
+    if bodies is None and '=' in args.geom:
+        bodies = load_bodies(args.geom)
+    polys = [(pts, True) for pts in bodies.values()] if bodies else geometry(args.geom)
     ingest_report = []
     if args.clean:
         polys, ingest_report = clean_soup(polys, args.bridge * args.hwall)
@@ -1053,7 +1067,8 @@ def build(args):
                 frac_cols_reduced=float(np.mean(np.concatenate(ncol_all) < N)) if ncol_all else None)
     out = args.out
     os.makedirs(out, exist_ok=True)
-    bodies = load_bodies(args.geom) if getattr(args, 'body_patches', False) else None
+    if not getattr(args, 'body_patches', False):
+        bodies = None
     walls = write_polymesh(out, P, cells, (xmin, xmax, ymin, ymax), args.dz, bodies,
                            getattr(args, 'farfield_patch', None), getattr(args, 'sides', 'empty'))
     write_system(out, walls)
@@ -1098,6 +1113,7 @@ def write_polymesh(case, P, cells, box, dz, bodies=None, farfield=None, sides='e
             elif abs(mx[1] - ymin) < tol: bnd['bottom'].append((ci, u, v))
             elif bodies is None: bnd['wall'].append((ci, u, v))
             else:
+                # Nearest-midpoint assignment assumes bodies are separated by more than a wall cell.
                 nearest = np.argmin([_segment_distance(mx[None], bodies[n])[0] for n in walls])
                 bnd[walls[nearest]].append((ci, u, v))
         else:
@@ -1288,10 +1304,15 @@ if __name__ == '__main__':
                     help='rectangle tiled by roots of side --domain, with delta + two finest cells of clearance')
     ap.add_argument('--body-patches', dest='body_patches', action='store_true', help='one wall patch per named body')
     ap.add_argument('--farfield-patch', dest='farfield_patch', help='merge inlet/outlet/top/bottom under this name')
-    ap.add_argument('--sides', choices=['empty', 'symmetry'], default='empty')
+    ap.add_argument('--sides', choices=['empty', 'symmetry'], default='empty',
+                    help='empty keeps the case 2D (default), symmetry gives a one-cell-thick 3D case')
     args = ap.parse_args()
-    if args.body_patches and '=' in args.geom:
-        names = list(load_bodies(args.geom))
+    try:
+        bodies = load_bodies(args.geom) if '=' in args.geom else None
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
+    if args.body_patches and bodies:
+        names = list(bodies)
         reserved = {'inlet', 'outlet', 'top', 'bottom', 'frontAndBack', 'sym'}
         if reserved.intersection(names):
             ap.error('body patch names must differ from domain boundary names')
@@ -1303,5 +1324,5 @@ if __name__ == '__main__':
     if args.body_patches and '=' not in args.geom: ap.error('--body-patches needs --geom name=file,...')
     if args.su2 and (args.body_patches or args.farfield_patch): ap.error('--su2 keeps the single wall/farfield markers')
     if args.wake_h is None: args.wake_h = 2 * args.hwall
-    info = build(args)
+    info = build(args, bodies)
     print(json.dumps(info, indent=1))
