@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Regression checks for optional rectangular domains (no OpenFOAM needed)."""
+import json
 import re
 import subprocess
 import sys
@@ -44,6 +45,9 @@ class V8(unittest.TestCase):
         result = run('v8', case, '--geom', 'airfoil', '--bounds', '-4', '8', '-4', '4',
                      '--domain', '4', '--lmin', '3', '--lmax', '9')
         self.assertEqual(result.returncode, 0, result.stderr)
+        info = json.loads((case / 'sfhm_info.json').read_text())
+        self.assertEqual(info['bad_bl_cells'], 0)
+        self.assertEqual(info['shell_retries'], [])
         points = (case / 'constant/polyMesh/points').read_text()
         xyz = np.array(re.findall(r'^\((\S+) (\S+) (\S+)\)$', points, re.M), float)
         np.testing.assert_allclose(xyz.min(0)[:2], [-4, -4])
@@ -51,6 +55,15 @@ class V8(unittest.TestCase):
         patches = boundary(case)
         self.assertEqual(list(patches), ['wall', 'inlet', 'outlet', 'top', 'bottom', 'frontAndBack'])
         self.assertTrue(all(count > 0 for _, count in patches.values()))
+
+    def test_rejects_insufficient_shell_clearance(self):
+        for xmin in (-0.01, -0.02):
+            with self.subTest(xmin=xmin):
+                result = run('v8', self.tmp / 'bad', '--geom', 'airfoil', '--domain', '4', '--lmax', '9',
+                             '--bounds', str(xmin), str(xmin + 12), '-4', '4')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('xmin clearance', result.stderr)
+                self.assertIn('0.035625', result.stderr)
 
     def test_rejects_unusable_bounds(self):
         for bounds, message in ((('-4', '7', '-4', '4'), 'whole multiple'), (('0', '8', '-4', '4'), 'enclose')):
