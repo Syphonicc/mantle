@@ -49,7 +49,16 @@ consistently oriented (outward normals) surface; units are kept.
 mantle examples/sphere.stl -o runs/placed --domain-origin -2,-2,-2 --domain-size 4 --level 6
 ```
 
-`--domain-size` sets the exact octree cube side. If the level is automatic,
-it is chosen from the specified side and surface size. `--grade` controls
-bulk cell gradation, `--h-max` limits bulk cell size, and `--repair-sj`
-sets the layer repair threshold. Defaults reproduce the existing CLI.
+An explicit `--domain-size` overrides `--farfield` and requires `--level`.
+The base octree spacing is `domain-size / 2^level`. Choose it close to
+`--h-surf`, particularly on thin trailing edges. The cube is centred on the
+body unless you also set `--domain-origin`. Every face of an explicit cube
+must clear the body by at least the final layer thickness `delta`.
+Use `--report-only` to check the placement before meshing.
+
+`--grade` controls how quickly the target size grows with wall distance.
+Try 0.2 to 0.5, starting at the default 0.25. Smaller positive values
+keep more fine cells away from the surface. `--h-max` caps the bulk cell
+size. `--repair-sj` sets the scaled Jacobian repair threshold from 0 to 1
+(default 0.05). The JSON summary records the origin, side, level spacing
+and nondefault sizing controls.
