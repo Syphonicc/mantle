@@ -557,6 +557,8 @@ class Quadtree:
         return out
 
 def root_counts(bounds, side):
+    if not math.isfinite(side) or side <= 0 or not all(map(math.isfinite, bounds)):
+        raise ValueError("--bounds must be finite and --domain must be finite and positive")
     counts = []
     for lo, hi in (bounds[:2], bounds[2:]):
         n = round((hi - lo) / side)
@@ -579,6 +581,17 @@ def build(args):
     bb0, bb1 = allp.min(0), allp.max(0)
     h_wall = args.hwall                        # target tangential spacing at the shell
     delta = args.delta; N = args.nlayers; r = args.growth
+    D = args.domain
+    bounds = getattr(args, 'bounds', None)
+    if bounds:
+        nroot = root_counts(bounds, D)
+        # Leave room for the shell and two finest bulk cells on every side.
+        margin = delta + 2 * D / 2**args.lmax
+        gaps = (bb0[0] - bounds[0], bounds[1] - bb1[0], bb0[1] - bounds[2], bounds[3] - bb1[1])
+        for side, gap in zip(('xmin', 'xmax', 'ymin', 'ymax'), gaps):
+            if gap < margin and not math.isclose(gap, margin, rel_tol=1e-12):
+                raise ValueError(f"--bounds must enclose every body with at least {margin:g} clearance "
+                                 f"(delta + two finest cells); {side} clearance is {gap:g}")
     imp = Implicit(polys, hs=h_wall / 4)
     T['ingest'] = time.time() - t0
 
@@ -641,12 +654,7 @@ def build(args):
 
         # ---- quadtree ----
         t2 = time.time()
-        D = args.domain
-        bounds = getattr(args, 'bounds', None)
         if bounds:
-            nroot = root_counts(bounds, D)
-            if not (bounds[0] < bb0[0] and bb1[0] < bounds[1] and bounds[2] < bb0[1] and bb1[1] < bounds[3]):
-                raise ValueError("--bounds must enclose every body")
             qt = Quadtree(bounds[0], bounds[2], D, args.lmax, *nroot)
         else:
             qt = Quadtree(-D / 2, -D / 2 + 0.5 * (bb0[1] + bb1[1]), D, args.lmax)
@@ -1277,7 +1285,7 @@ if __name__ == '__main__':
     ap.add_argument('--wake-src-xmin', dest='wake_src_xmin', type=float, default=None)
     ap.add_argument('--su2', action='store_true', help='also write native SU2 mesh (mesh.su2)')
     ap.add_argument('--bounds', type=float, nargs=4, metavar=('XMIN', 'XMAX', 'YMIN', 'YMAX'),
-                    help='rectangular domain tiled by square roots of side --domain')
+                    help='rectangle tiled by roots of side --domain, with delta + two finest cells of clearance')
     ap.add_argument('--body-patches', dest='body_patches', action='store_true', help='one wall patch per named body')
     ap.add_argument('--farfield-patch', dest='farfield_patch', help='merge inlet/outlet/top/bottom under this name')
     ap.add_argument('--sides', choices=['empty', 'symmetry'], default='empty')

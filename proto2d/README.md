@@ -17,7 +17,9 @@ Outputs: `runs/<case>/constant/polyMesh`, `sfhm_info.json`, `mesh_*.png`, `log.c
 
 
 v8 adds optional rectangular domains. The extents must both be whole multiples
-of the square root size `--domain`, and the rectangle must enclose the body.
+of the square root size `--domain`, and each side must clear every body by at
+least `delta + 2 * domain / 2**lmax`. This leaves room for the boundary layer
+and two cells at the finest quadtree level.
 
 ```bash
 python3 sfhm2d_v8.py --geom airfoil --bounds -4 8 -4 4 --domain 4 --lmin 3 --lmax 9 --out runs/v8/rect
