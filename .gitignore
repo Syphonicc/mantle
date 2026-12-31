@@ -23,3 +23,9 @@ CLAUDE.md
 RESEARCH_literature_v*.md
 RESEARCH_volume_meshing_v*.md
 study.md
+
+# private working notes
+docs/MATH_NOTES_v1.md
+
+# experiment build directories
+rcore/target_*/

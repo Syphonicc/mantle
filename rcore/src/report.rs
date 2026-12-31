@@ -365,6 +365,80 @@ fn describe(cl: &mut Cluster, bvh: &Bvh, feats: &Features, g: &Geometry, lc: &Lo
     cl.suggestion = sug;
 }
 
+/// A place where the default layer fallback changed the mesh so that it runs (`layerfix::fallback`), described for the engineer.
+#[derive(Clone, Debug)]
+pub struct Treated {
+    pub at: V3,
+    /// "straightened" | "stack merged" | "region merged" | "unresolved"
+    pub action: &'static str,
+    pub quads: usize,
+    pub wall_area: f64,
+    pub layers: (u8, u8),
+    /// wall-cell height over the requested first height
+    pub first_ratio: f64,
+    pub feature: String,
+    pub cause: String,
+    pub suggestion: String,
+    pub flipped: bool,
+}
+
+/// Nearby geometry, likely cause and suggestion (as for the issue clusters) at wall points of layer defects.
+pub fn describe_points(pts: &[V3], lc: &Locate) -> Vec<(String, String, String)> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let bvh = Bvh::new(lc.tris);
+    let owned;
+    let geom: &Geometry = match lc.geom {
+        Some(g) => g,
+        None => {
+            owned = checks::analyze(lc.tris, 25.0);
+            &owned
+        }
+    };
+    let feats = Features::detect(lc.tris, &FeatureOptions::default());
+    pts.iter()
+        .map(|&p| {
+            let mut cl = Cluster {
+                severity: Severity::Warning,
+                n_cells: 1,
+                centroid: p,
+                lo: p,
+                hi: p,
+                checks: Vec::new(),
+                n_core: 0,
+                n_pillow: 0,
+                n_layer: 1,
+                layers: None,
+                max_skew: 0.0,
+                max_nonorth: 0.0,
+                max_aspect: 0.0,
+                min_vol: 0.0,
+                n_extra: 0,
+                wall_dist: 0.0,
+                feature: String::new(),
+                cause: String::new(),
+                suggestion: String::new(),
+                rank: 0.0,
+            };
+            describe(&mut cl, &bvh, &feats, geom, lc);
+            (cl.feature, cl.cause, cl.suggestion)
+        })
+        .collect()
+}
+
+/// Write an OpenFOAM cellSet `constant/polyMesh/sets/<name>` (same cell numbering as the polyMesh).
+pub fn write_cellset_named(dir: &Path, name: &str, cells: &[u32]) -> std::io::Result<()> {
+    let d = dir.join("constant").join("polyMesh").join("sets");
+    std::fs::create_dir_all(&d)?;
+    let mut s = format!("FoamFile\n{{\n    version     2.0;\n    format      ascii;\n    class       cellSet;\n    location    \"constant/polyMesh/sets\";\n    object      {name};\n}}\n\n{}\n(\n", cells.len());
+    for c in cells {
+        s += &format!("{c}\n");
+    }
+    s += ")\n";
+    std::fs::write(d.join(name), s)
+}
+
 /// Write `constant/polyMesh/sets/mantleBadCells` (OpenFOAM cellSet; same cell numbering as the polyMesh).
 pub fn write_cellset(dir: &Path, cells: &[u32]) -> std::io::Result<()> {
     let sets = dir.join("constant").join("polyMesh").join("sets");
@@ -420,6 +494,8 @@ pub struct Params {
     pub layer_cells: usize,
     pub orphan_faces: usize,
     pub layer_nonpositive: usize,
+    /// folded wall faces before the fold fixup, merges kept, folded faces left
+    pub folds: [usize; 3],
     pub layer_sj_min: f64,
     pub su2_nonpositive: usize,
     pub first: [f64; 3],
@@ -431,6 +507,8 @@ pub struct Full<'a> {
     pub sizing: &'a [Finding],
     pub params: &'a Params,
     pub mesh: &'a MeshReport,
+    /// places changed by the layer fallback (empty when it did not run)
+    pub treated: &'a [Treated],
 }
 
 pub fn verdict(f: &Full) -> Verdict {
@@ -522,6 +600,8 @@ pub fn markdown(f: &Full) -> String {
     if p.su2_nonpositive > 0 {
         s += &format!("- WARNING: {} SU2 elements fail the validity check after decomposition\n", p.su2_nonpositive);
     }
+    s += &treated_summary(f);
+    s += &treated_md(f);
     s += "\n## Input checks\n\n";
     s += &geom_table(g);
     let mut inp: Vec<&Finding> = g.findings.iter().collect();
@@ -692,6 +772,119 @@ pub fn terminal(f: &Full) -> String {
                 c.suggestion
             );
         }
+    }
+    s
+}
+
+fn treated_summary(f: &Full) -> String {
+    let t = f.treated;
+    let [fb, fm, fa] = f.params.folds;
+    let fold_line = if fb > 0 {
+        format!("- folded wall faces: {fb} found in the layer build, {} unfolded by {fm} wall-node merges, {fa} left\n", fb.saturating_sub(fa))
+    } else {
+        String::new()
+    };
+    if t.is_empty() {
+        return fold_line;
+    }
+    let done: Vec<&Treated> = t.iter().filter(|x| x.action != "unresolved").collect();
+    let merged = |x: &&&Treated| x.action != "straightened" && x.action != "wall nodes moved" && x.action != "nodes relaxed";
+    let area: f64 = done.iter().filter(merged).map(|x| x.wall_area.abs()).sum::<f64>() + 0.0;
+    let left = t.len() - done.len();
+    let changed = done.iter().filter(merged).count();
+    let share = 100.0 * area / f.geom.area.max(1e-300);
+    let mut s = if done.is_empty() {
+        String::new()
+    } else {
+        format!("- layer fallback: {} places changed so the solver can run ({} with fewer or no layers over {:.3e} of wall, {:.4} % of the wall area); see 'What mantle changed'\n", done.len(), changed, area, share)
+    };
+    if left > 0 {
+        s += &format!("- ERROR: {left} places still hold invalid cells after the fallback (listed in 'What mantle changed' and under Issues)\n");
+    }
+    fold_line + &s
+}
+
+fn treated_md(f: &Full) -> String {
+    let t = f.treated;
+    if t.is_empty() {
+        return String::new();
+    }
+    let total = f.geom.area.max(1e-300);
+    let mut s = String::from("\n## What mantle changed\n\nThe cells below failed OpenFOAM's validity checks after the layer repair. mantle changed them, mildest change first, so that the mesh runs. Each place lists what was done and whether it is likely to matter. All changed cells are in the cellSet `constant/polyMesh/sets/mantleTreatedCells` (`foamToVTK -cellSet mantleTreatedCells`).\n\n");
+    // places of one kind within 2 delta of each other are reported together
+    let mut grp: Vec<Treated> = Vec::new();
+    let mut cnt: Vec<usize> = Vec::new();
+    for x in t {
+        let near = grp.iter().position(|g| g.action == x.action && g.flipped == x.flipped && (0..3).map(|d| (g.at[d] - x.at[d]).powi(2)).sum::<f64>().sqrt() < 2.0 * f.params.delta);
+        match near {
+            Some(j) => {
+                let w = cnt[j] as f64;
+                let g = &mut grp[j];
+                g.at = [0, 1, 2].map(|d| (g.at[d] * w + x.at[d]) / (w + 1.0));
+                g.quads += x.quads;
+                g.wall_area += x.wall_area;
+                g.first_ratio = g.first_ratio.max(x.first_ratio);
+                g.layers = (g.layers.0.min(x.layers.0), g.layers.1.max(x.layers.1));
+                cnt[j] += 1;
+            }
+            None => {
+                grp.push(x.clone());
+                cnt.push(1);
+            }
+        }
+    }
+    let mut order: Vec<&Treated> = grp.iter().collect();
+    let rank = |x: &Treated| match x.action { "unresolved" => 0, "no layers (user)" => 1, "region merged" => 2, "stack merged" => 3, _ => 4 };
+    order.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.wall_area.partial_cmp(&a.wall_area).unwrap_or(std::cmp::Ordering::Equal)));
+    let shown = 25usize;
+    for (i, x) in order.iter().take(shown).enumerate() {
+        let share = 100.0 * x.wall_area / total;
+        let what = match x.action {
+            "straightened" => "columns straightened (straight spokes from the wall node to the shell, same layer count)".to_string(),
+            "stack merged" if x.layers.0 <= 1 => format!("layers 1-{} merged into one cell at the wall (one column)", x.layers.1),
+            "stack merged" => format!("layers {}-{} merged into one cell (one column; the wall cell is unchanged)", x.layers.0, x.layers.1),
+            "region merged" => format!("no layers: the whole layer stack of {} columns is one polyhedral cell", x.quads),
+            "wall nodes moved" => format!("{} wall nodes of folded wall faces moved along the wall (at most {:.2e}) so the faces unfold", x.quads, x.first_ratio),
+            "nodes relaxed" => format!("layer nodes of the columns around {} wall faces moved (one at a time, each to the position that best opens its worst cell); layer count and first height are kept", x.quads),
+            "no layers (user)" => format!("no resolved boundary layer, as requested with --no-layers-at: the layers over {} wall faces are evenly spaced (same cell count, first cell {:.0}x the requested height), blending back over two rings of columns", x.quads, x.first_ratio),
+            _ => "could not be made valid".to_string(),
+        };
+        let matters = match x.action {
+            "straightened" => format!("Unlikely: the layer count is kept and the first cell is {:.1}x the requested height; cells are slightly more skewed than the field-following columns would be.", x.first_ratio),
+            "stack merged" if x.layers.0 > 1 => "Unlikely: the wall cell and its y+ are unchanged; the outer part of the boundary layer is resolved more coarsely over one surface cell.".to_string(),
+            "wall nodes moved" => "Unlikely: the wall surface is represented slightly off the sharp edge here (by at most the distance above); layers and first height are unchanged.".to_string(),
+            "nodes relaxed" => "Unlikely: the cells keep their layers and first height; they are reshaped locally, so they may be more skewed than their neighbours.".to_string(),
+            "unresolved" => "Yes: invalid cells remain here; OpenFOAM may still run, Fluent will not. Use the fix below, or the toolkit options in the README.".to_string(),
+            _ => format!(
+                "The wall cell here is {:.0}x the requested first height (y+ about {:.0}x the target) over {:.3e} of wall ({:.4} % of the wall area): wall shear and heat flux are not resolved by the layers there. It matters only if this spot is flow-critical (leading edge, suction peak, separation line); at corners, junctions and bases it rarely changes integrated forces.",
+                x.first_ratio, x.first_ratio, x.wall_area, share
+            ),
+        };
+        let (why, fix) = if x.action == "no layers (user)" {
+            ("Requested with --no-layers-at.".to_string(), "Remove the --no-layers-at option to get the resolved layers back.".to_string())
+        } else if x.flipped {
+            (
+                "The wall face of these layer cells is folded: the columns of one fan bridge two sharp edges closer than a surface cell (e.g. the two edges of a blunt trailing edge), so the face between their wall nodes points into the wall. The layer build merges such wall nodes where the merge unfolds every wall face it touches; here no merge did, and no merge of layer cells can fix a folded wall face.".to_string(),
+                format!("Make the gap between the two edges at least two surface cells wide: --h-surf at most half the edge spacing near here, or a rounded / wider blunt edge in CAD. Current h_surf {:.3e}.", f.params.h_surf),
+            )
+        } else {
+            (x.cause.clone(), x.suggestion.clone())
+        };
+        let pl = if x.quads > 1 { format!(", {} shell quads", x.quads) } else { String::new() };
+        s += &format!("### Place {} ({}{}) near {}\n\n- what mantle did: {}\n- nearby geometry: {}\n- why it was needed: {}\n- does it matter: {}\n- fix: {}\n\n", i + 1, x.action, pl, p3(x.at), what, x.feature, why, matters, fix);
+    }
+    if order.len() > shown {
+        let rest = &order[shown..];
+        s += &format!("{} more places ({} straightened, {} stack merged, {} region merged), total wall area {:.3e}; all are in `mantle_summary.json` (`fallback_sites`).\n\n", rest.len(), rest.iter().filter(|x| x.action == "straightened").count(), rest.iter().filter(|x| x.action == "stack merged").count(), rest.iter().filter(|x| x.action == "region merged").count(), rest.iter().map(|x| x.wall_area).sum::<f64>());
+    }
+    s
+}
+
+/// Inactive OpenFOAM fvOptions example limiting velocity and turbulent viscosity in the flagged cellSets (written as `constant/fvOptions.mantle`).
+pub fn fvoptions_example(sets: &[&str]) -> String {
+    let mut s = String::from("/*  mantle: example fvOptions for the cells the report flags (OpenFOAM v2512 / ESI).\n    Not active: copy the entries you want into constant/fvOptions. A few distorted cells can produce spurious\n    velocity or eddy-viscosity spikes that stall convergence; these limits keep such spikes local. Set `max` to\n    about 2-3x the largest velocity you expect in the flow. Check the cells with:\n        foamToVTK -cellSet <set>   (then load VTK/*/<set>.vtk in ParaView)\n    See docs/TOOLKIT.md for the other options. */\n\nFoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       dictionary;\n    location    \"constant\";\n    object      fvOptions;\n}\n\n");
+    for set in sets {
+        s += &format!("{set}LimitU\n{{\n    type            limitVelocity;\n    selectionMode   cellSet;\n    cellSet         {set};\n    max             100;    // [m/s] adjust: 2-3x the expected maximum velocity\n}}\n\n{set}LimitNut\n{{\n    type            limitTurbulenceViscosity;\n    selectionMode   cellSet;\n    cellSet         {set};\n    c               1e5;    // nut <= c * nu\n}}\n\n");
     }
     s
 }

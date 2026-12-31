@@ -13,7 +13,7 @@
 //!   polyhedron). Surface elements are written with the normal pointing INTO the fluid domain (SU2 convention, found
 //!   empirically: outward-oriented elements make SU2_CFD report re-orientation of every surface element).
 
-use crate::cutmesh::{CutMesh, FARFIELD, ORPHAN, WALL};
+use crate::cutmesh::{CutMesh, FARFIELD, ORPHAN, ROOT, WALL};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -89,6 +89,72 @@ pub fn element_valid(ty: u8, p: &[V3]) -> bool {
         12 => (0..8).all(|i| dot(cross(sub(p[NB[i][0]], p[i]), sub(p[NB[i][1]], p[i])), sub(p[NB[i][2]], p[i])) > 0.0),
         _ => false,
     }
+}
+
+/// Continuous version of `element_valid`: the worst corner of the element as a scaled Jacobian (corner determinant over the product of its
+/// three edge lengths; pyramids: corner tets over the cube of the longest apex edge), in [-1, 1], positive iff the element is valid.
+pub fn element_score(ty: u8, p: &[V3]) -> f64 {
+    let sj = |o: V3, a: V3, b: V3, c: V3| -> f64 {
+        let (u, v, w) = (sub(a, o), sub(b, o), sub(c, o));
+        dot(cross(u, v), w) / (dot(u, u) * dot(v, v) * dot(w, w)).sqrt().max(1e-300)
+    };
+    match ty {
+        10 => sj(p[0], p[1], p[2], p[3]),
+        14 => {
+            let q = [p[0], p[1], p[2], p[3]];
+            let a = p[4];
+            [[0, 1, 2], [0, 2, 3], [0, 1, 3], [1, 2, 3]].iter().map(|t| {
+                let (x, y, z) = (q[t[0]], q[t[1]], q[t[2]]);
+                let l = [x, y, z].iter().map(|r| dot(sub(*r, a), sub(*r, a)).sqrt()).fold(0.0, f64::max);
+                6.0 * tet_vol(x, y, z, a) / (l * l * l).max(1e-300)
+            }).fold(f64::INFINITY, f64::min)
+        }
+        13 => {
+            let g = [p[0], p[2], p[1], p[3], p[5], p[4]];
+            (0..6).map(|i| {
+                let (j, k) = ((i % 3 + 1) % 3 + 3 * (i / 3), (i % 3 + 2) % 3 + 3 * (i / 3));
+                let o = (i + 3) % 6;
+                let s = sj(g[i], g[j], g[k], g[o]);
+                if i < 3 { s } else { -s }
+            }).fold(f64::INFINITY, f64::min)
+        }
+        12 => (0..8).map(|i| sj(p[i], p[NB[i][0]], p[NB[i][1]], p[NB[i][2]])).fold(f64::INFINITY, f64::min),
+        _ => -1.0,
+    }
+}
+
+/// Continuous version of `polys_decomposable`: 1 when the polyhedron decomposes about one apex, else minus the share of its faces whose
+/// pyramid / tet to the best apex found is inverted.
+pub fn polys_score(pts: &[V3], faces: &[(&[u32], bool)]) -> f64 {
+    let n0 = pts.len() as u32;
+    let mut extra: Vec<V3> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    for &(v, own) in faces {
+        match split_face(pts, v) {
+            None => {
+                if v.len() == 3 {
+                    items.push(Item::Tri(if own { [v[0], v[1], v[2]] } else { [v[2], v[1], v[0]] }));
+                } else {
+                    items.push(Item::Quad(if own { [v[0], v[1], v[2], v[3]] } else { [v[3], v[2], v[1], v[0]] }));
+                }
+            }
+            Some((c, tris)) => {
+                let id = if let Some(c) = c {
+                    extra.push(c);
+                    n0 + extra.len() as u32 - 1
+                } else {
+                    u32::MAX
+                };
+                for t in tris {
+                    let t = if t[2] == u32::MAX { [t[0], t[1], id] } else { t };
+                    items.push(Item::Tri(if own { t } else { rev3(t) }));
+                }
+            }
+        }
+    }
+    let p = |i: u32| if i < n0 { pts[i as usize] } else { extra[(i - n0) as usize] };
+    let bad = find_apex(&p, &items).1;
+    if bad == 0 { 1.0 } else { -(bad as f64) / items.len().max(1) as f64 }
 }
 
 /// Triangulation of a polygon face (> 4 vertices) in the owner orientation: a centre point (vertex mean, else area
@@ -516,12 +582,13 @@ pub fn write_su2(m: &CutMesh, path: &Path) -> std::io::Result<Su2Stats> {
         }
     }
     // boundary elements
-    let mut marks: [Vec<(u8, [u32; 4])>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut marks: [Vec<(u8, [u32; 4])>; 4] = Default::default();
     for (fi, f) in m.faces.iter().enumerate() {
         let k = match f.patch {
             WALL => 0,
             FARFIELD => 1,
             ORPHAN => 2,
+            ROOT => 3,
             _ => continue,
         };
         let v = &f.verts;
@@ -559,10 +626,11 @@ pub fn write_su2(m: &CutMesh, path: &Path) -> std::io::Result<Su2Stats> {
     for (i, p) in pts.iter().enumerate() {
         writeln!(w, "{:.16e} {:.16e} {:.16e} {i}", p[0], p[1], p[2])?;
     }
-    let names = [m.patch_name, "farfield", "orphan"];
-    let nm = if marks[2].is_empty() { 2 } else { 3 };
+    let names = [m.patch_name, "farfield", "orphan", "root"];
+    let nm = 2 + marks[2..].iter().filter(|v| !v.is_empty()).count();
     writeln!(w, "NMARK= {nm}")?;
-    for k in 0..nm {
+    for k in 0..names.len() {
+        if k >= 2 && marks[k].is_empty() { continue; }
         writeln!(w, "MARKER_TAG= {}\nMARKER_ELEMS= {}", names[k], marks[k].len())?;
         for (ty, e) in &marks[k] {
             if *ty == 5 {

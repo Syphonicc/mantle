@@ -404,6 +404,19 @@ mod tests {
     }
 
     #[test]
+    fn merged_group_is_one_valid_cell() {
+        // the layer fallback's primitive: two cubes merged into one polyhedron (the shared face dropped) keep the volume and pass every check
+        let mut m = two_cubes(0.0);
+        let (fg, _) = m.foam_geom();
+        assert!(m.group_valid(&[0, 1], &fg));
+        let newid = m.merge_groups(&[vec![0, 1]]);
+        assert_eq!(newid, vec![0, 0]);
+        assert_eq!(m.cells.len(), 1);
+        let (q, _) = compute(&m);
+        assert!((q.vol_total - 2.0).abs() < 1e-12 && q.n_neg_vol == 0 && q.n_pyramid_err == 0 && q.n_unclosed == 0, "{}", q.vol_total);
+    }
+
+    #[test]
     fn inverted_cell_is_flagged() {
         let mut m = two_cubes(0.0);
         // push the shared face's y=1 corners beyond the second cell (x = 2.5): cell 1 turns inside out

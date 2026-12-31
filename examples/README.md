@@ -49,20 +49,41 @@ consistently oriented (outward normals) surface; units are kept.
 mantle examples/sphere.stl -o runs/placed --domain-origin -2,-2,-2 --domain-size 4 --level 6
 ```
 
-`--domain-size` sets the exact octree cube side. If the level is automatic,
-it is chosen from the specified side and surface size. `--grade` controls
-bulk cell gradation, `--h-max` limits bulk cell size, and `--repair-sj`
-sets the layer repair threshold. Defaults reproduce the existing CLI.
+An explicit `--domain-size` overrides `--farfield` and requires `--level`.
+The base octree spacing is `domain-size / 2^level`. Choose it close to
+`--h-surf`, particularly on thin trailing edges. The cube is centred on the
+body unless you also set `--domain-origin`. Every face of an explicit cube
+must clear the body by at least the final layer thickness `delta`.
+Use `--report-only` to check the placement before meshing.
 
+`--grade` controls how quickly the target size grows with wall distance.
+Try 0.2 to 0.5, starting at the default 0.25. Smaller positive values
+keep more fine cells away from the surface. `--h-max` caps the bulk cell
+size. `--repair-sj` sets the scaled Jacobian repair threshold from 0 to 1
+(default 0.05). The JSON summary records the origin, side, level spacing
+and nondefault sizing controls.
 
 ## Experimental half-domain meshing
 
-Place the octree cube so that the open root is on the lower y face. Use
-`--root-plane Y` to hold shell and layer rim nodes on that plane, and
-`--root-tol T` to set the capture tolerance. `--box-max X,Y,Z` removes whole
-cells starting beyond the given upper corner (limits must be octree face planes).
-The root and newly exposed outer faces become part of the farfield patch; assign
-their solver boundary conditions separately if needed. The options require layers.
-Inspect `root-hold.json` for the node displacement and dropped-cell count.
-The step is experimental; core/layer quality statistics from before cropping
-may still describe the original larger mesh.
+```bash
+mantle examples/sphere.stl -o runs/half --domain-origin -2,0,-2 --domain-size 4 --level 6 \
+    --h-surf 0.0625 --h-max 0.25 --root-plane 0 --box-max 2,2,2
+python3 rcore/tests/half_domain_smoke.py rcore/target/release/mantle
+```
+
+The root plane must match the lower y face of the explicit cube and intersect
+the body. This face alone is exempt from the shell clearance rule. Both the
+OpenFOAM mesh and the SU2 mesh have a separate `root` boundary for assigning
+symmetry or wall conditions. Specify the boundary condition in the solver.
+
+`--root-tol` is the maximum correction in units of `h_surf` (default 0.5).
+It applies only to the rim of the lower y face. A misplaced plane or an
+open shell edge away from the rim causes an error. The optional upper corner
+`--box-max X,Y,Z` must leave the shell intact and follow existing cell faces.
+The crop removes whole cells and assigns newly exposed faces to `farfield`.
+Both features require at least one layer.
+
+Check `half_domain` in `mantle_summary.json` or the identical statistics in
+`root-hold.json` for the displacement, cropped cells and final validity
+checks. The report includes final cell counts. Scaled Jacobians refer to
+the construction stages before the final hold and crop.

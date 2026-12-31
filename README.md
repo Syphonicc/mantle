@@ -56,6 +56,8 @@ On an 8-core laptop CPU (Ryzen 7 4800H) the example sphere meshes in about 7 s (
 
 Every run also writes **`mantle_report.md`**: input checks (holes, flipped triangles, overlapping parts, features that the chosen sizing cannot resolve), checkMesh-equivalent quality metrics computed by mantle itself, and a list of localised issues with likely cause and suggested fix. Problem cells are written as the OpenFOAM cellSet `mantleBadCells` for viewing in ParaView. `mantle input.stl --report-only` checks a geometry without meshing it.
 
+Where the boundary layers cannot be built cleanly, a fallback changes the cells so the solver can run: it straightens columns, unfolds wall faces, or uses fewer layers locally. The report's section "What mantle changed" lists every such place with what was done, whether it is likely to matter, and a fix. The changed cells are in the cellSet `mantleTreatedCells`, with an example `constant/fvOptions.mantle` that limits velocity and eddy viscosity there. [docs/TOOLKIT.md](docs/TOOLKIT.md) covers what to do about flagged places, on the mesh side (for example `--no-layers-at X,Y,Z,R`) and in OpenFOAM and SU2.
+
 `mantle --help` lists all options (presets, layer count, growth, first cell height, far-field size). Sizing is automatic by default, including thin bodies such as wings. See [examples/](examples/README.md); `examples/oneram6_full.stl` is the ONERA M6 wing (mirrored to full span from the SU2 test case).
 
 ## Gallery
