@@ -18,6 +18,7 @@ for name in "$@"; do for mode in $MODES; do
   cap python3 wall_layer_stats_v2.py $out --dy0 $dy --tag $tag > $out.wall.json 2>&1
   python3 - $out $name $mode $(( $(date +%s) - t0 )) $(cat $out.mem 2>/dev/null || echo 0) >> $OUT <<'P'
 import json, re, sys
+from checkmesh_skew_v1 import skew_faces
 out, name, mode, secs, mem = sys.argv[1:6]
 s = json.load(open(out + '/mantle_summary.json')); cm = open(out + '/log.checkMesh').read()
 num = lambda p: int(m.group(1)) if (m := re.search(p, cm)) else 0
@@ -26,7 +27,7 @@ try: w = json.loads(open(out + '.wall.json').read().strip().splitlines()[-1])
 except Exception: pass
 r = s['pipeline'].get('relax_first') or {}
 print(json.dumps({'shape': name, 'mode': mode, 'cells': s['cells'], 'secs': int(secs), 'mem_mb': int(mem) // 1024, 'neg': s['nonpositive_cells'],
-  'pyr': num(r'Error in face pyramids: (\d+)'), 'sev70': num(r'\(> 70 degrees\) faces: (\d+)'), 'skew': num(r'highly skew faces.*?: (\d+)'),
+  'pyr': num(r'Error in face pyramids: (\d+)'), 'sev70': num(r'\(> 70 degrees\) faces: (\d+)'), 'skew': skew_faces(cm),
   'mesh_ok': 'Mesh OK' in cm, 'lifted': r.get('lifted_columns', 0), 'on_spec': round(100 * w.get('on_spec', 0), 3),
   'collapsed': round(100 * w.get('collapsed', 0), 3), 'verdict': s.get('verdict', '')[:60]}))
 P
