@@ -32,8 +32,8 @@ with `--grade-fac F` (default 0.5 times the final surface size) or
 
 For example, these two commands request the same size above y = 0.
 
-    mantle examples/box.stl -o runs/factor --h-surf 0.0625 --farfield 4 --graded-shell on --pillow-init cone --grade-y 0 --grade-fac 0.5
-    mantle examples/box.stl -o runs/absolute --h-surf 0.0625 --farfield 4 --graded-shell on --pillow-init cone --grade-y 0 --grade-h 0.03125
+    mantle examples/sphere.stl -o runs/factor --h-surf 0.0625 --farfield 4 --foam-only --graded-shell on --pillow-init cone --grade-y 0 --grade-fac 0.5
+    mantle examples/sphere.stl -o runs/absolute --h-surf 0.0625 --farfield 4 --foam-only --graded-shell on --pillow-init cone --grade-y 0 --grade-h 0.03125
 
 Use `--edge-refine F` or `--edge-refine-h H` to refine within one layer
 thickness of sharp edges. This uses the existing sharp-edge test. The
@@ -47,6 +47,15 @@ the requested targets after conversion.
 At a 2:1 change in shell size, layers around sharp edges can distort or
 invert. Inspect the layer Jacobians and non-orthogonality even when
 `checkMesh` passes. These controls are experimental.
+
+With the commands above, the two size specifications gave byte-identical
+OpenFOAM meshes. Replacing `sphere.stl` with `box.stl` exposed the fan
+problem with either specification.
+
+| Input | Cells | Non-positive volumes | Minimum scaled Jacobian (layer / core) | OpenFOAM v2512 `checkMesh` |
+|---|---:|---:|---|---|
+| Sphere | 154,680 | 0 | 0.264 / 0.262 | Mesh OK |
+| Box | 105,922 | 0 | 0.006 / 0.300 | Failed skewness check, 10 highly skew faces |
 
 ## Example geometries
 
