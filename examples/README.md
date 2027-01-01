@@ -22,6 +22,32 @@ layer direction per neighbouring cell (prisms / pyramids). Where a layer cell ca
 trailing-edge corners at y+ ~ 1), the first height of those few columns is raised (counts in `mantle_summary.json`, key `relax_first`). Explicit flags override the preset. The input must be a closed,
 consistently oriented (outward normals) surface; units are kept.
 
+## Experimental local refinement
+
+Local refinement requires `--graded-shell on`. Pick one station with
+`--grade-x X`, `--grade-y Y` or `--grade-z Z`. A triangle qualifies when its
+centroid coordinate is strictly greater than the station. Set the target
+with `--grade-fac F` (default 0.5 times the final surface size) or
+`--grade-h H` in the input geometry's units.
+
+For example, these two commands request the same size above y = 0.
+
+    mantle examples/box.stl -o runs/factor --h-surf 0.0625 --farfield 4 --graded-shell on --pillow-init cone --grade-y 0 --grade-fac 0.5
+    mantle examples/box.stl -o runs/absolute --h-surf 0.0625 --farfield 4 --graded-shell on --pillow-init cone --grade-y 0 --grade-h 0.03125
+
+Use `--edge-refine F` or `--edge-refine-h H` to refine within one layer
+thickness of sharp edges. This uses the existing sharp-edge test. The
+smallest target wins where station, edge and curvature sizing overlap.
+Factors are clamped to 0.001 through 1. Absolute sizes must fall within
+that same range times the final `h_surf`. The octree allows at most three
+extra levels, so some targets may be finer than the available cells.
+The report and the `local_refinement` entry in `mantle_summary.json` record
+the requested targets after conversion.
+
+At a 2:1 change in shell size, layers around sharp edges can distort or
+invert. Inspect the layer Jacobians and non-orthogonality even when
+`checkMesh` passes. These controls are experimental.
+
 ## Example geometries
 
 | File | Body | Notes |
@@ -41,30 +67,3 @@ consistently oriented (outward normals) surface; units are kept.
     source /usr/lib/openfoam/openfoam2512/etc/bashrc
     checkMesh -case CASE_DIR
     SU2_CFD your_config.cfg                  # MESH_FILENAME= CASE_DIR/mesh.su2, MARKER_HEATFLUX/ISOTHERMAL= ( wall ), MARKER_FAR= ( farfield )
-
-
-## Experimental study settings
-
-The `--x-NAME VALUE` switches expose existing pipeline and optimiser settings
-for reproducible parameter studies. With no switches the original defaults apply.
-
-| Group | Names (after `--x-`) |
-|---|---|
-| Layer construction | snap, hg-k, features, cont, cont-rings, zip, smooth, columns |
-| Octree | extra-levels |
-| Pillow optimisation | gamma, theta-max, core-move, opt-cap, opt-ring, opt-sweeps, sj-remove, fillet-k |
-| Layer repair | relax-step, relax-max, relax-rounds, merge, merge-cap, merge-passes, untangle-rings |
-
-Use `on` or `off` for switches and `nearest` or `harmonic` for columns.
-For example: `--x-relax-step 2 --x-relax-max 100 --x-relax-rounds 4`.
-These are experiment controls and may require mesh quality checks for each case.
-
-
-## Local surface refinement zones
-
-`--x-feature-h H --x-feature-r R` requests an absolute surface cell size for
-triangle centroids within R of detected sharp curves. `--x-tip-h H --x-tip-y Y`
-requests a cell size on triangles with centroid y > Y. Zones combine with each
-other and existing sizing by taking the smallest size. `--x-extra-levels N`
-limits the additional octree depth. These experimental options work with the
-graded-shell controls for nonuniform shell cell sizes.

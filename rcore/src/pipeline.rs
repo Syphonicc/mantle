@@ -8,6 +8,10 @@ use crate::sizing::{self, CurvOptions, CurvStats};
 use std::path::Path;
 use std::time::Instant;
 
+/// Coordinate used for the triangle-centroid station test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis { X, Y, Z }
+
 /// Everything the pipeline needs; `delta < 0` means 4 h_surf, `dy0 <= 0` the stack fit for `growth`, `h_max` infinite = domain size.
 #[derive(Clone, Debug)]
 pub struct MeshSpec {
@@ -50,8 +54,9 @@ pub struct MeshSpec {
     pub curvature: bool,
     pub curv: CurvOptions,
     pub extra_levels: u8,
-    /// synthetic grading (tests / bench): triangles with centroid z > `grade_z` get the surface size `grade_fac * h_surf` (the octree gets the
-    /// extra levels needed); combined with `curvature` by taking the minimum
+    /// Station coordinate (historically called grade_z). The centroid must be strictly above it
+    /// on grade_axis. Take the smaller of grade_fac * h_surf and any existing triangle size.
+    pub grade_axis: Axis,
     pub grade_z: Option<f64>,
     pub grade_fac: f64,
     /// feature refinement: triangles within the layer thickness of a sharp edge (turn above `feature_angle`, default 60) get the surface size
@@ -65,23 +70,13 @@ pub struct MeshSpec {
     pub fan_bend: bool,
     /// wall-defined sub-spokes in sharp-edge fans with sectors wider than this many degrees (`fanrefine`); `None` = off
     pub fan_refine: Option<f64>,
-    /// Local surface sizes near features and span stations.
-    pub zones: crate::zones::Zones,
-    /// `layerfix::untangle` rings
-    pub untangle_rings: usize,
-    /// `layerfix::relax_first_height` step, maximum and rounds
-    pub relax_step: f64,
-    pub relax_max: f64,
-    pub relax_rounds: usize,
-    /// merge invalid layer cells; `None` follows `relax_first`
-    pub merge: Option<bool>,
-    pub merge_cap: u32,
-    pub merge_passes: usize,
+    /// user regions (centre, radius) where the layers are removed (`--no-layers-at`, via the layer fallback)
+    pub no_layers: Vec<([f64; 3], f64)>,
 }
 
 impl Default for MeshSpec {
     fn default() -> Self {
-        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, zones: Default::default(), untangle_rings: 2, relax_step: 3.0, relax_max: 1000.0, relax_rounds: 8, merge: None, merge_cap: 6, merge_passes: 4 }
+        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_axis: Axis::Z, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new() }
     }
 }
 
@@ -103,6 +98,8 @@ pub struct Summary {
     pub pillow_hexes: usize,
     pub layer_cells: usize,
     pub layer_nonpositive: usize,
+    /// fold fixup of the layer build: folded wall faces before, absorb merges kept, folded faces left
+    pub folds: [usize; 3],
     pub layer_sj_min: f64,
     pub first_min: f64,
     pub first_median: f64,
@@ -130,6 +127,87 @@ pub struct Summary {
     pub t_report: f64,
     /// hex-core statistics (graded shell counters etc.)
     pub hc: crate::hexcore::HcStats,
+    /// places changed by the layer fallback
+    pub treated: Vec<crate::report::Treated>,
+}
+
+/// Apply local targets to the existing curvature field before choosing the octree depth.
+fn refine_surface(tris: &[Tri], sizes: &mut [f64], spec: &MeshSpec, h_surf: f64, delta: f64) -> Result<(), String> {
+    if !spec.opt.graded_shell {
+        return Err("station and sharp-edge refinement require --graded-shell on".into());
+    }
+    if let Some(station) = spec.grade_z {
+        let d = spec.grade_axis as usize;
+        let target = h_surf * spec.grade_fac.clamp(1e-3, 1.0);
+        for (t, h) in tris.iter().zip(sizes.iter_mut()) {
+            if (t[0][d] + t[1][d] + t[2][d]) / 3.0 > station {
+                *h = h.min(target);
+            }
+        }
+    }
+    if let Some(fe) = spec.edge_refine {
+        let target = h_surf * fe.clamp(1e-3, 1.0);
+        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
+        let wn = crate::wallnormal::WallNormals::new(tris, ang);
+        let bvh = crate::bvh::Bvh::new(tris);
+        let near: Vec<bool> = crate::tree::par_map(tris, |t| {
+            let c = [0, 1, 2].map(|d| (t[0][d] + t[1][d] + t[2][d]) / 3.0);
+            wn.sharp_within(&bvh, c, delta)
+        });
+        for (h, nr) in sizes.iter_mut().zip(near) {
+            if nr {
+                *h = h.min(target);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn station_uses_centroids_and_preserves_finer_sizes() {
+    let tris = [
+        [[1., -2., 0.], [1., 1., 0.], [1., 1., 3.]],
+        [[0., 1., 0.], [0., 1., 1.], [0., 2., 0.]],
+        [[1., 1., 1.], [2., 1., 1.], [1., 2., 1.]],
+    ];
+    let mut spec = MeshSpec { grade_z: Some(0.), ..Default::default() };
+    assert!(refine_surface(&tris, &mut [1.; 3], &spec, 1., 1.).is_err());
+    spec.opt.graded_shell = true;
+    for (axis, expected) in [(Axis::X, [0.5, 1., 0.1]), (Axis::Y, [1., 0.5, 0.1]), (Axis::Z, [0.5, 0.5, 0.1])] {
+        spec.grade_axis = axis;
+        let mut sizes = [1., 1., 0.1];
+        refine_surface(&tris, &mut sizes, &spec, 1., 1.).unwrap();
+        assert_eq!(sizes, expected);
+    }
+}
+
+#[test]
+fn sharp_edges_use_layer_thickness_and_combine_with_the_station() {
+    let tris = crate::stl::read(std::path::Path::new("../examples/box.stl")).unwrap();
+    let mut spec = MeshSpec { grade_z: Some(0.), grade_fac: 0.25, edge_refine: Some(0.5), ..Default::default() };
+    spec.opt.graded_shell = true;
+    let mut sizes = vec![1.; tris.len()];
+    refine_surface(&tris, &mut sizes, &spec, 1., 0.01).unwrap();
+    assert!(sizes.contains(&1.) && sizes.contains(&0.25));
+    refine_surface(&tris, &mut sizes, &spec, 1., 0.5).unwrap();
+    assert!(sizes.contains(&0.5) && sizes.contains(&0.25) && !sizes.contains(&1.));
+}
+
+fn check_depth(level: u8, graded: bool) -> Result<(), String> {
+    // The graded shell needs one additional bit for doubled-lattice keys.
+    let limit = crate::octree::MAX_LEVEL - u8::from(graded);
+    if level > limit {
+        return Err(format!("refinement needs octree level {level}, maximum is {limit}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn refinement_must_fit_the_octree_lattice() {
+    assert!(check_depth(20, false).is_ok());
+    assert!(check_depth(21, false).is_err());
+    assert!(check_depth(19, true).is_ok());
+    assert!(check_depth(20, true).is_err());
 }
 
 /// Run the pipeline on `tris` and write the requested outputs under `out`.
@@ -165,44 +243,15 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         sf.tri_h = Some(th);
         curv = Some(st);
     }
-    if let Some(zc) = spec.grade_z {
-        let fine = spec.grade_fac.clamp(1e-3, 1.0);
-        let mut th = sf.tri_h.take().unwrap_or_else(|| vec![h_surf; tris.len()]);
-        for (t, h) in tris.iter().zip(th.iter_mut()) {
-            if (t[0][2] + t[1][2] + t[2][2]) / 3.0 > zc {
-                *h = h.min(h_surf * fine);
-            }
-        }
+    if spec.grade_z.is_some() || spec.edge_refine.is_some() {
+        let th = sf.tri_h.get_or_insert_with(|| vec![h_surf; tris.len()]);
+        refine_surface(tris, th, spec, h_surf, delta)?;
         let cs = spec.size / (1u64 << spec.lmax) as f64;
-        let hmin = th.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hmin = th.iter().copied().fold(f64::INFINITY, f64::min);
         lvl = lvl.max(spec.lmax + ((cs / hmin).log2().ceil().max(0.0) as u8).min(spec.extra_levels));
-        sf.tri_h = Some(th);
-    }
-    if let Some(fe) = spec.edge_refine {
-        let fine = fe.clamp(1e-3, 1.0);
-        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
-        let wn = crate::wallnormal::WallNormals::new(tris, ang);
-        let bvh = crate::bvh::Bvh::new(tris);
-        let mut th = sf.tri_h.take().unwrap_or_else(|| vec![h_surf; tris.len()]);
-        let near: Vec<bool> = crate::tree::par_map(tris, |t| {
-            let c = [0, 1, 2].map(|d| (t[0][d] + t[1][d] + t[2][d]) / 3.0);
-            wn.sharp_within(&bvh, c, delta)
-        });
-        for (h, &nr) in th.iter_mut().zip(&near) {
-            if nr {
-                *h = h.min(h_surf * fine);
-            }
-        }
-        let cs = spec.size / (1u64 << spec.lmax) as f64;
-        let hmin = th.iter().cloned().fold(f64::INFINITY, f64::min);
-        lvl = lvl.max(spec.lmax + ((cs / hmin).log2().ceil().max(0.0) as u8).min(spec.extra_levels));
-        sf.tri_h = Some(th);
-    }
-    if let Some(hmin) = crate::zones::apply(&spec.zones, tris, h_surf, if spec.feature_angle > 0.0 { spec.feature_angle } else { 25.0 }, &mut sf.tri_h) {
-        let cs = spec.size / (1u64 << spec.lmax) as f64;
-        lvl = lvl.max(spec.lmax + (((cs / hmin).log2() - 1e-9).ceil().max(0.0) as u8).min(spec.extra_levels));
     }
     let t_sizing = t0.elapsed().as_secs_f64();
+    check_depth(lvl, opt.graded_shell)?;
     let oc = Octree::build_clipped(tris, spec.origin, spec.size, lvl, &sf, 0, spec.mode, Clip::Shell { delta });
     let t_octree = t0.elapsed().as_secs_f64();
     let viol = oc.balance_violations();
@@ -226,7 +275,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         let b = crate::edgeband::bands(&hc.shell, tris, ang, delta, &crate::edgeband::GridOptions::default());
         eprintln!("edgeband {} \"seconds\": {:.3}", b.json(), te.elapsed().as_secs_f64());
     }
-    if std::env::var_os("MANTLE_E3").is_some() {
+    if crate::exp::on("edge-bands") {
         // edge-aligned shell (stages E3/E4): band meshes applied to the hex core; the layer step builds prisms over the band polygons
         let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
         let e3 = crate::edgeshell::apply(&mut hc, tris, ang, &crate::edgeshell::E3Options::default());
@@ -246,17 +295,42 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
             let bvh = crate::bvh::Bvh::new(tris);
             let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 25.0 };
             let wn = crate::wallnormal::WallNormals::new(tris, ang);
-            Some(crate::layerfix::untangle(&hc, l, &bvh, &wn, spec.untangle_rings, 200_000))
+            Some(crate::layerfix::untangle(&hc, l, &bvh, &wn, 2, 200_000))
         }
         _ => None,
     };
     let relax = match lm.as_mut() {
-        Some(l) if spec.relax_first => Some(crate::layerfix::relax_first_height(&hc, l, spec.relax_step, spec.relax_max, spec.relax_rounds)),
+        Some(l) if spec.relax_first => Some(crate::layerfix::relax_configured(&hc, l)),
         _ => None,
     };
+    // Layer fallback (default since 22 Dec 2026; A/B: MANTLE_NO_FALLBACK): straighten / unfold / merge ladder for the cells still invalid, and
+    // the `--no-layers-at` regions (`layerfix::fallback`)
+    let fb_on = std::env::var_os("MANTLE_NO_FALLBACK").is_none() || crate::exp::on("layer-fallback");
+    let fallback = match lm.as_mut() {
+        Some(l) if spec.relax_first && (fb_on || !spec.no_layers.is_empty()) => Some(crate::layerfix::fallback(&hc, l, &crate::bvh::Bvh::new(tris), &spec.no_layers)),
+        _ => None,
+    };
+    if let (Some(l), true) = (lm.as_ref(), std::env::var_os("MANTLE_DBG_NEGCELLS").is_some()) {
+        // debug: every non-positive-volume cell after the fallback (layer level, 0 = core / pillow; centre; OpenFOAM score)
+        let first = l.mesh.cells.len() - l.cell_layer.len();
+        let mut k = 0;
+        for c in 0..l.mesh.cells.len() {
+            if l.mesh.cell_volume(c) <= 0.0 || (std::env::var_os("MANTLE_DBG_BADCELLS").is_some() && l.mesh.foam_cell_score(c) <= 0.0) {
+                let lev = if c >= first { l.cell_layer[c - first] } else { 0 };
+                let mut vs: Vec<u32> = l.mesh.cells[c].faces.iter().flat_map(|&f| l.mesh.faces[f as usize].verts.iter().copied()).collect();
+                vs.sort_unstable();
+                vs.dedup();
+                let cc = vs.iter().fold([0.0; 3], |a, &q| { let x = l.mesh.points[q as usize]; [a[0] + x[0], a[1] + x[1], a[2] + x[2]] }).map(|x| x / vs.len() as f64);
+                eprintln!("NEGCELL {} layer {} at {:.4e} {:.4e} {:.4e} vol {:.3e} foam {:.3}", c, lev, cc[0], cc[1], cc[2], l.mesh.cell_volume(c), l.mesh.foam_cell_score(c));
+                k += 1;
+            }
+        }
+        eprintln!("NEGCELL total {}", k);
+    }
     // last: cells still invalid are merged with a neighbour (local layer termination); changes cell ids
+    // (the fallback supersedes it, and its cell ids for the report would go stale)
     let merged = match lm.as_mut() {
-        Some(l) if spec.merge.unwrap_or(spec.relax_first) => Some(crate::layerfix::merge_invalid_layer_cells(l, spec.merge_cap, spec.merge_passes)),
+        Some(l) if spec.relax_first && fallback.is_none() => Some(crate::layerfix::merge_invalid_layer_cells(l, 6, 4)),
         _ => None,
     };
     if let (Some(l), Some(md)) = (lm.as_mut(), spec.fan_refine) {
@@ -295,6 +369,30 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     if spec.write_foam {
         crate::report::write_cellset(out, &mesh.bad_cells).map_err(io)?;
     }
+    // places changed by the layer fallback, described like the issue clusters
+    let treated: Vec<crate::report::Treated> = match &fallback {
+        Some(f) if !f.sites.is_empty() => {
+            let loc = crate::report::Locate { tris, geom, h_surf, delta, nlayers, growth, n_core: s.core_cells, n_pillow: s.pillow_hexes, layer_bad: &[], cell_layer: &[] };
+            let at: Vec<[f64; 3]> = f.sites.iter().map(|x| x.at).collect();
+            let d = crate::report::describe_points(&at, &loc);
+            let dy0v = lm.as_ref().map_or(1.0, |l| l.stats.dy0).max(1e-300);
+            f.sites
+                .iter()
+                .zip(d)
+                .map(|(x, (feature, cause, suggestion))| crate::report::Treated { at: x.at, action: x.action, quads: x.quads, wall_area: x.wall_area, layers: x.layers, first_ratio: if x.action == "wall nodes moved" { x.first_h } else { x.first_h / dy0v }, feature, cause, suggestion, flipped: x.flipped })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if spec.write_foam {
+        if let Some(f) = &fallback {
+            crate::report::write_cellset_named(out, "mantleTreatedCells", &f.cells).map_err(io)?;
+        }
+        let sets: Vec<&str> = [("mantleTreatedCells", fallback.as_ref().is_some_and(|f| !f.cells.is_empty())), ("mantleBadCells", !mesh.bad_cells.is_empty())].iter().filter(|x| x.1).map(|x| x.0).collect();
+        if !sets.is_empty() {
+            std::fs::write(out.join("constant").join("fvOptions.mantle"), crate::report::fvoptions_example(&sets)).map_err(io)?;
+        }
+    }
     let t_report = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let s2 = if spec.write_su2 { crate::su2::write_su2(m, &out.join("mesh.su2")).map_err(io)? } else { Default::default() };
@@ -309,6 +407,13 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     };
     let lj = match &merged {
         Some(r) => format!("{lj}, \"layer_merge\": {}", r.json()),
+        None => lj,
+    };
+    let lj = match &fallback {
+        Some(f) => {
+            let sites: Vec<String> = f.sites.iter().map(|x| format!("{{\"at\": [{:e}, {:e}, {:e}], \"action\": \"{}\", \"quads\": {}, \"wall_area\": {:e}, \"layers\": [{}, {}], \"first_h\": {:e}}}", x.at[0], x.at[1], x.at[2], x.action, x.quads, x.wall_area, x.layers.0, x.layers.1, x.first_h)).collect();
+            format!("{lj}, \"fallback\": {}, \"fallback_sites\": [{}]", f.json(), sites.join(", "))
+        }
         None => lj,
     };
     let lj = match &fix {
@@ -343,6 +448,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     );
     let ls = lm.as_ref().map(|l| &l.stats);
     Ok(Summary {
+        treated,
         json,
         delta,
         dy0: ls.map_or(0.0, |l| l.dy0),
@@ -359,6 +465,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         pillow_hexes: s.pillow_hexes,
         layer_cells: ls.map_or(0, |l| l.hex + l.prism + l.pyramid + l.poly),
         layer_nonpositive: ls.map_or(0, |l| l.n_nonpositive),
+        folds: ls.map_or([0; 3], |l| [l.folded_before, l.fold_merges, l.folded_after]),
         layer_sj_min: ls.map_or(f64::NAN, |l| l.sj_min),
         first_min: ls.map_or(0.0, |l| l.first_min),
         first_median: ls.map_or(0.0, |l| l.first_median),
