@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 /// One experimental feature.
 pub struct Exp {
     pub name: &'static str,
-    /// legacy environment variable that also switches it on (any value; numeric values are read by the feature where noted)
+    /// Environment variable for this switch or numeric setting.
     pub env: &'static str,
     /// promising | mixed | not working | diagnostic
     pub status: &'static str,
@@ -18,7 +18,18 @@ pub struct Exp {
     pub evidence: &'static str,
 }
 
+const fn sizing(name: &'static str, env: &'static str, what: &'static str) -> Exp {
+    Exp { name, env, what, status: "mixed", evidence: "needs --graded-shell on. Sphere passed, box had 10 skew faces at y > 0. See examples/README.md." }
+}
+
 pub const LIST: &[Exp] = &[
+    sizing("grade-x", "MANTLE_EXP_GRADE_X", "station x for triangle centroids above it (choose one axis)"),
+    sizing("grade-y", "MANTLE_EXP_GRADE_Y", "station y for triangle centroids above it (choose one axis)"),
+    sizing("grade-z", "MANTLE_EXP_GRADE_Z", "station z for triangle centroids above it (choose one axis)"),
+    sizing("grade-fac", "MANTLE_EXP_GRADE_FAC", "station size as a factor of h_surf (default 0.5)"),
+    sizing("grade-h", "MANTLE_EXP_GRADE_H", "absolute station size in geometry units, exclusive with grade-fac"),
+    sizing("edge-refine", "MANTLE_EXP_EDGE_REFINE", "size factor within one layer thickness of sharp edges"),
+    sizing("edge-refine-h", "MANTLE_EXP_EDGE_REFINE_H", "absolute sharp-edge size in geometry units, exclusive with edge-refine"),
     Exp {
         name: "ortho-smooth",
         env: "MANTLE_EXP_ORTHO",
@@ -77,30 +88,65 @@ pub const LIST: &[Exp] = &[
     },
 ];
 
-static ON: OnceLock<Vec<&'static str>> = OnceLock::new();
+type Selection = Vec<(&'static str, Option<f64>)>;
+static ON: OnceLock<Selection> = OnceLock::new();
 
-/// Switch features on for this run (call once, before meshing). Unknown names are an error.
-pub fn set(names: &[String]) -> Result<(), String> {
-    let mut v = Vec::new();
-    for n in names.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        match LIST.iter().find(|e| e.name == n) {
-            Some(e) => v.push(e.name),
-            None => return Err(format!("--exp: unknown feature '{n}' (see --list-exp)")),
+fn is_station(name: &str) -> bool {
+    matches!(name, "grade-x" | "grade-y" | "grade-z")
+}
+
+/// Direct sizing switches are aliases for the corresponding --exp name=value entry.
+pub fn is_sizing(name: &str) -> bool {
+    is_station(name) || matches!(name, "grade-fac" | "grade-h" | "edge-refine" | "edge-refine-h")
+}
+
+fn select(names: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Selection, String> {
+    let mut selected = Selection::new();
+    let mut overrides = Vec::new();
+    for arg in names.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let (name, value) = arg.split_once('=').map_or((arg, None), |(n, v)| (n, Some(v)));
+        let e = LIST.iter().find(|e| e.name == name).ok_or_else(|| format!("--exp: unknown feature '{name}' (see --list-exp)"))?;
+        if !is_sizing(e.name) {
+            if value.is_some() {
+                return Err(format!("--exp: {name} does not take a value"));
+            }
+            selected.push((e.name, None));
+        } else {
+            let v = value.ok_or_else(|| format!("--exp: expected {name}=VALUE"))?;
+            if overrides.iter().any(|&(n, _)| n == name) {
+                return Err(format!("--exp: duplicate setting {name}"));
+            }
+            overrides.push((e.name, v));
         }
     }
-    ON.set(v).map_err(|_| "--exp given twice".to_string())
-}
-
-/// Is feature `name` on (by `--exp` or by its legacy environment variable)?
-pub fn on(name: &str) -> bool {
-    if ON.get().is_some_and(|v| v.contains(&name)) {
-        return true;
+    for e in LIST.iter().filter(|e| is_sizing(e.name)) {
+        let raw = overrides.iter().find(|&&(n, _)| n == e.name).map(|&(_, v)| v.to_owned()).or_else(|| env(e.env));
+        let Some(raw) = raw else { continue };
+        let v = raw.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| format!("{} requires a finite value", e.name))?;
+        if !is_station(e.name) && v <= 0.0 {
+            return Err(format!("{} must be positive", e.name));
+        }
+        selected.push((e.name, Some(v)));
     }
-    LIST.iter().find(|e| e.name == name).is_some_and(|e| std::env::var_os(e.env).is_some())
+    Ok(selected)
 }
 
-/// Numeric parameter of a feature from its environment variable, else `default` (when the feature is on).
+/// Configure one run. Explicit settings take precedence over their environment variables.
+pub fn set(names: &[String]) -> Result<(), String> {
+    let selected = select(names, |k| std::env::var(k).ok())?;
+    ON.set(selected).map_err(|_| "--exp given twice".to_string())
+}
+
+pub fn on(name: &str) -> bool {
+    ON.get().is_some_and(|v| v.iter().any(|&(n, _)| n == name))
+        || LIST.iter().any(|e| e.name == name && !is_sizing(e.name) && std::env::var_os(e.env).is_some())
+}
+
+/// Validated numeric setting or the legacy environment parameter of an enabled switch.
 pub fn param(name: &str, default: f64) -> Option<f64> {
+    if let Some(&(_, Some(v))) = ON.get().and_then(|v| v.iter().find(|&&(n, _)| n == name)) {
+        return Some(v);
+    }
     if !on(name) {
         return None;
     }
@@ -115,9 +161,13 @@ pub fn active() -> Vec<&'static str> {
 
 /// `--list-exp` text.
 pub fn listing() -> String {
-    let mut s = String::from("experimental features (off by default; enable with --exp name[,name...]; details and evidence: docs/EXPERIMENTAL.md)\n\n");
+    let mut s = String::from("experimental features (off by default; enable with --exp name[,name...], sizing accepts name=value; details and evidence: docs/EXPERIMENTAL.md)\n\n");
     for e in LIST {
-        s += &format!("  {:<18} [{}]\n      {}\n      evidence: {}\n", e.name, e.status, e.what, e.evidence);
+        if is_sizing(e.name) {
+            s += &format!("  {}=VALUE [{}]\n      {}\n      --{} VALUE or {}\n      evidence: {}\n", e.name, e.status, e.what, e.name, e.env, e.evidence);
+        } else {
+            s += &format!("  {:<18} [{}]\n      {}\n      evidence: {}\n", e.name, e.status, e.what, e.evidence);
+        }
     }
     s
 }
@@ -125,6 +175,30 @@ pub fn listing() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizing_settings_are_listed_and_explicit_values_win() {
+        let args = ["predict-invalid", "grade-y=-1", "grade-h=0.01"].map(String::from);
+        let selected = select(&args, |name| match name {
+            "MANTLE_EXP_GRADE_Y" => Some("invalid".into()),
+            "MANTLE_EXP_EDGE_REFINE_H" => Some("0.005".into()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(selected, [("predict-invalid", None), ("grade-y", Some(-1.)), ("grade-h", Some(0.01)), ("edge-refine-h", Some(0.005))]);
+        let text = listing();
+        for e in LIST.iter().filter(|e| is_sizing(e.name)) {
+            assert!(text.contains(&format!("{}=VALUE", e.name)) && text.contains(e.env));
+        }
+    }
+
+    #[test]
+    fn sizing_rejects_bad_values_and_duplicates() {
+        for arg in ["grade-h", "grade-h=", "grade-x=NaN", "grade-y=inf", "edge-refine=0", "edge-refine-h=-1", "ortho-smooth=1"] {
+            assert!(select(&[arg.to_string()], |_| None).is_err(), "{arg}");
+        }
+        assert!(select(&["grade-z=1".into(), "grade-z=2".into()], |_| None).is_err());
+        assert!(select(&[], |k| (k == "MANTLE_EXP_GRADE_H").then(|| "-1".into())).is_err());
+    }
 
     #[test]
     fn names_are_unique_and_listed() {
