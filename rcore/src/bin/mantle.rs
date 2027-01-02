@@ -2,7 +2,7 @@
 use rcore::dexel::Tri;
 use rcore::hexcore::{self, Options};
 use rcore::checks;
-use rcore::pipeline::{self, MeshSpec, Summary};
+use rcore::pipeline::{self, Axis, MeshSpec, Summary};
 use rcore::report;
 use rcore::sizing::CurvOptions;
 use rcore::stl;
@@ -37,9 +37,10 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --graded-shell on|off graded conforming shell (experimental, default off): shell quads may change size 2:1 (surface T-join + face templates, `surfq`), so curvature sizing can refine leading edges and tips; off = one uniform shell level
   --pillow-init cp|cone start of the pillow tops (experimental, default cp = closest-point targets): cone = ray targets of a cone field that keeps every fibre inside the cone of its incident core-boundary quad normals (fixes folded pillow hexes at 2:1 steps of the graded core boundary)
   --untangler local|pillow pillow-layer untangler (experimental, default local = pattern search): pillow = certified fold-free solve on the pillow + one ring of core hexes; falls back to local if its certificate fails
-  --edge-refine F      feature refinement (experimental): surface size F * h_surf within the layer thickness of sharp edges (finer trailing-edge fans;
-                       use with --graded-shell on --pillow-init cone)
-  --grade-z Z --grade-fac F  test hook: triangles with centroid z > Z get the surface size F * h_surf (default F 0.5); use with --graded-shell on
+  --edge-refine F | --edge-refine-h H  target F * h_surf or absolute H within the layer thickness of sharp edges
+  --grade-x X | --grade-y Y | --grade-z Z  refine triangles with centroid strictly above one station on the chosen axis
+  --grade-fac F | --grade-h H  station target F * h_surf (default F 0.5) or absolute H
+                       Both refinements require --graded-shell on. Try --pillow-init cone. Graded steps can damage sharp-edge fans.
   --curv-c C           cells per radius of curvature, h = C R (default 0.25, ~25 cells per circle)
   --h-min H            smallest surface size (default h_surf / 8; the octree gets at most 3 extra levels)
   --su2-only           write only CASE_DIR/mesh.su2
@@ -48,7 +49,8 @@ usage: mantle INPUT.stl -o CASE_DIR [options]
   --report-only        run the input checks and sizing warnings only, print them (and write CASE_DIR/mantle_report.md if -o is given), exit
   --no-layers-at X,Y,Z,R  remove the boundary layers within R of the point (columns there get evenly spaced cells, blended over two rings;
                        repeatable). For spots the report flags, when resolved layers there are not worth the cell quality
-  --exp NAME[,NAME]    switch on experimental features (off by default, not validated as defaults; recorded in the report)
+  --exp NAME[,NAME]    enable experiments or set sizing parameters, e.g. --exp grade-y=0,grade-h=0.01
+                       See --list-exp for names. Sizing parameters and their direct flags use the same validation.
   --list-exp           list the experimental features with their status and evidence, exit
   --quiet              no stdout summary
   --json               print the JSON summary instead of the text summary
@@ -58,6 +60,57 @@ output: CASE_DIR/constant/polyMesh (patches wall, farfield), CASE_DIR/system/*, 
         CASE_DIR/mantle_report.md (input checks, sizing, checkMesh-equivalent quality, localised issues, suggestions),
         CASE_DIR/constant/polyMesh/sets/mantleBadCells (cellSet of bad cells: foamToVTK -cellSet mantleBadCells, open in ParaView)
 The STL must be a closed, consistently oriented surface (any units; the mesh uses the same units).";
+
+#[derive(Clone, Copy)]
+enum Target {
+    Factor(f64),
+    Absolute(f64),
+}
+
+impl Target {
+    // Resolve only after thin-body and layer sizing have determined h_surf.
+    fn factor(self, h_surf: f64) -> Result<f64, String> {
+        match self {
+            Self::Factor(f) => Ok(f.clamp(1e-3, 1.0)),
+            Self::Absolute(h) if (1e-3..=1.0).contains(&(h / h_surf)) => Ok(h / h_surf),
+            Self::Absolute(h) => Err(format!("absolute refinement size {h:e} must lie between 0.001 and 1 times h_surf ({h_surf:e})")),
+        }
+    }
+}
+
+struct Refinement {
+    station: Option<(Axis, f64)>,
+    station_size: Option<Target>,
+    edge_refine: Option<Target>,
+}
+
+impl Refinement {
+    fn from_settings(graded: bool, value: impl Fn(&str) -> Option<f64>) -> Result<Self, String> {
+        let mut station = None;
+        for (name, axis) in [("grade-x", Axis::X), ("grade-y", Axis::Y), ("grade-z", Axis::Z)] {
+            if let Some(x) = value(name) {
+                if station.replace((axis, x)).is_some() {
+                    return Err("select only one station with grade-x, grade-y or grade-z".into());
+                }
+            }
+        }
+        let target = |factor: &str, absolute: &str| match (value(factor), value(absolute)) {
+            (Some(_), Some(_)) => Err(format!("{factor} and {absolute} are mutually exclusive")),
+            (Some(f), None) => Ok(Some(Target::Factor(f))),
+            (None, Some(h)) => Ok(Some(Target::Absolute(h))),
+            (None, None) => Ok(None),
+        };
+        let station_size = target("grade-fac", "grade-h")?;
+        let edge_refine = target("edge-refine", "edge-refine-h")?;
+        if station_size.is_some() && station.is_none() {
+            return Err("grade-fac and grade-h require grade-x, grade-y or grade-z".into());
+        }
+        if !graded && (station.is_some() || edge_refine.is_some()) {
+            return Err("station and sharp-edge refinement require --graded-shell on".into());
+        }
+        Ok(Self { station, station_size, edge_refine })
+    }
+}
 
 struct Cli {
     input: PathBuf,
@@ -82,9 +135,6 @@ struct Cli {
     graded: bool,
     pillow_init: hexcore::PillowInit,
     untangler: hexcore::Untangler,
-    grade_z: Option<f64>,
-    grade_fac: f64,
-    edge_refine: Option<f64>,
     fan_split: Option<f64>,
     shell_centroid: usize,
     fan_align: (bool, bool),
@@ -104,7 +154,7 @@ struct Cli {
 }
 
 fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
-    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new(), curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, exps: Vec::new(), list_exp: false };
+    let mut c = Cli { input: PathBuf::new(), out: PathBuf::new(), yplus: None, re: None, dy0: None, layers: None, growth: 1.2, delta: None, h_surf: None, farfield: 5.0, preset: "medium".into(), level: None, fillet: 1.0, angle: 60.0, edge_nodes: true, phong: true, untangle_layers: false, relax_first: true, curvature: false, graded: false, pillow_init: hexcore::PillowInit::ClosestPoint, untangler: hexcore::Untangler::Local, fan_split: None, shell_centroid: 10, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new(), curv_c: 0.25, h_min: None, su2: true, foam: true, quiet: false, json: false, force: false, report_only: false, exps: Vec::new(), list_exp: false };
     let (mut have_in, mut have_out) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -133,14 +183,13 @@ fn parse_args(args: &[String]) -> Result<Option<Cli>, String> {
             "--graded-shell" => c.graded = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--graded-shell: on|off, got '{o}'")) },
             "--pillow-init" => c.pillow_init = match val("cp|cone")?.as_str() { "cp" => hexcore::PillowInit::ClosestPoint, "cone" => hexcore::PillowInit::Cone, o => return Err(format!("--pillow-init: cp|cone, got '{o}'")) },
             "--untangler" => c.untangler = match val("local|pillow")?.as_str() { "local" => hexcore::Untangler::Local, "pillow" => hexcore::Untangler::Pillow, o => return Err(format!("--untangler: local|pillow, got '{o}'")) },
-            "--grade-z" => c.grade_z = Some(val("Z")?.parse::<f64>().map_err(|e| format!("--grade-z: {e}"))?),
-            "--edge-refine" => c.edge_refine = Some(num(val("F")?, a)?),
+            // The original sizing flags and the new axis/size forms are aliases for registry parameters.
+            s if s.strip_prefix("--").is_some_and(rcore::exp::is_sizing) => c.exps.push(format!("{}={}", &s[2..], val("value")?)),
             "--shell-centroid" => c.shell_centroid = val("N")?.parse::<usize>().map_err(|e| format!("--shell-centroid: {e}"))?,
             "--fan-align" => c.fan_align = match val("s|phi|both|off")?.as_str() { "s" => (true, false), "phi" => (false, true), "both" => (true, true), "off" => (false, false), o => return Err(format!("--fan-align: s|phi|both|off, got '{o}'")) },
             "--fan-bend" => c.fan_bend = match val("on|off")?.as_str() { "on" => true, "off" => false, o => return Err(format!("--fan-bend: on|off, got '{o}'")) },
             "--fan-refine" => c.fan_refine = { let v = val("DEG|off")?; if v == "off" { None } else { Some(num(v, a)?) } },
             "--fan-split" => c.fan_split = { let v = val("DEG|off")?; if v == "off" { None } else { Some(num(v, a)?) } },
-            "--grade-fac" => c.grade_fac = num(val("F")?, a)?,
             "--curv-c" => c.curv_c = num(val("C")?, a)?,
             "--h-min" => c.h_min = Some(num(val("H")?, a)?),
             "--su2-only" => c.foam = false,
@@ -311,6 +360,7 @@ fn t(x: f64) -> String {
 }
 
 fn run(c: &Cli) -> Result<(), String> {
+    let local = Refinement::from_settings(c.graded, |name| rcore::exp::param(name, 0.0))?;
     let tris = stl::read(&c.input)?;
     let geom = checks::analyze(&tris, c.angle);
     let input = c.input.display().to_string();
@@ -364,8 +414,35 @@ fn run(c: &Cli) -> Result<(), String> {
         eprintln!("warning: delta {delta:.3e} < 2 x h_surf {h_surf:.3e}: the layer shell is thinner than two surface cells; expect a poor hex core / pillow layer");
     }
     let sizing = checks::sizing_findings(&geom, &tris, h_surf, delta);
+    let grade_fac = local.station_size.unwrap_or(Target::Factor(0.5)).factor(h_surf)?;
+    let edge_refine = local.edge_refine.map(|target| target.factor(h_surf)).transpose()?;
+    let mut refinement = String::new();
+    let mut refinement_json = String::new();
+    if local.station.is_some() || edge_refine.is_some() {
+        refinement.push_str("\n## Local refinement\n\n");
+        let params: Vec<_> = rcore::exp::active().into_iter().filter(|n| rcore::exp::is_sizing(n))
+            .filter_map(|n| rcore::exp::param(n, 0.0).map(|v| (n, v))).collect();
+        let args = params.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(",");
+        refinement += &format!("Reproduce with `--graded-shell on --exp {args}`.\n\n");
+        let settings = params.iter().map(|(n, v)| format!(r#""{n}": {v}"#)).collect::<Vec<_>>().join(", ");
+        let mut fields = vec![format!(r#""settings": {{{settings}}}"#)];
+        if let Some((axis, station)) = local.station {
+            let axis = ["x", "y", "z"][axis as usize];
+            let h = grade_fac * h_surf;
+            refinement += &format!("Triangles with centroid {axis} > {station} have a target size of {h:e}.\n\n");
+            fields.push(format!(r#""axis": "{axis}", "station": {station}, "station_h": {h:e}"#));
+        }
+        if let Some(f) = edge_refine {
+            let h = f * h_surf;
+            refinement += &format!("The target size within {delta:e} of sharp edges is {h:e}.\n\n");
+            fields.push(format!(r#""edge_h": {h:e}, "edge_radius": {delta:e}"#));
+        }
+        refinement.push_str("Graded shell transitions at sharp edges can distort layer fans. Check cell Jacobians and non-orthogonality.\n");
+        refinement_json = format!(r#", "local_refinement": {{{}}}"#, fields.join(", "));
+    }
     if c.report_only {
-        let md = report::input_markdown(&input, &geom, Some(&sizing));
+        let mut md = report::input_markdown(&input, &geom, Some(&sizing));
+        md += &refinement;
         if !c.out.as_os_str().is_empty() {
             std::fs::create_dir_all(&c.out).map_err(|e| e.to_string())?;
             std::fs::write(c.out.join("mantle_report.md"), &md).map_err(|e| e.to_string())?;
@@ -426,9 +503,10 @@ fn run(c: &Cli) -> Result<(), String> {
         layer_untangle: c.untangle_layers,
         relax_first: c.relax_first,
         curvature: c.curvature,
-        grade_z: c.grade_z,
-        grade_fac: c.grade_fac,
-        edge_refine: c.edge_refine,
+        grade_axis: local.station.map_or(Axis::Z, |s| s.0),
+        grade_z: local.station.map(|s| s.1),
+        grade_fac,
+        edge_refine,
         fan_split: c.fan_split,
         fan_align: c.fan_align,
         fan_bend: c.fan_bend,
@@ -479,11 +557,12 @@ fn run(c: &Cli) -> Result<(), String> {
         let line = format!("Experimental features on: {} (not validated as defaults; see `mantle --list-exp`)\n\n", act.join(", "));
         md = md.replacen("## Summary\n\n", &format!("## Summary\n\n{line}"), 1);
     }
+    md += &refinement;
     std::fs::write(c.out.join("mantle_report.md"), md).map_err(|e| e.to_string())?;
     let curv_json = r.curv.as_ref().map_or("null".to_string(), |s| format!("{{\"c\": {}, \"h_min\": {:e}, \"h_max\": {:e}, \"refined_tris\": {}, \"sharp_tris\": {}, \"r_min\": {:e}}}", c.curv_c, s.h_min_used, s.h_max_used, s.n_refined, s.n_sharp_tris, s.r_min));
     let exp_json = format!("[{}]", act.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "));
     let hdr = format!(
-        "{{\"experimental\": {}, \"input\": \"{}\", \"n_tris\": {}, \"bbox\": [[{:e}, {:e}, {:e}], [{:e}, {:e}, {:e}]], \"length\": {:e}, \"preset\": \"{}\", \"h_surf\": {:e}, \"delta\": {:e}, \"dy0\": {:e}, \"layers\": {}, \"growth\": {}, \"fillet\": {}, \"level\": {}, \"domain_side\": {:e}, \"cells\": {}, \"hex\": {}, \"poly\": {}, \"prism\": {}, \"pyramid\": {}, \"n_points\": {}, \"nonpositive_cells\": {}, \"orphan_faces\": {}, \"layer_nonpositive\": {}, \"layer_sj_min\": {:e}, \"core_sj_min\": {:e}, \"first_cell\": [{:e}, {:e}, {:e}], \"t\": {{\"octree\": {:.3}, \"hexcore\": {:.3}, \"layers\": {:.3}, \"foam\": {:.3}, \"su2\": {:.3}, \"total\": {:.3}}}, \"verdict\": \"{}\", \"curvature\": {}, \"leaves_per_level\": {:?}, \"pipeline\": ",
+        "{{\"experimental\": {}{refinement_json}, \"input\": \"{}\", \"n_tris\": {}, \"bbox\": [[{:e}, {:e}, {:e}], [{:e}, {:e}, {:e}]], \"length\": {:e}, \"preset\": \"{}\", \"h_surf\": {:e}, \"delta\": {:e}, \"dy0\": {:e}, \"layers\": {}, \"growth\": {}, \"fillet\": {}, \"level\": {}, \"domain_side\": {:e}, \"cells\": {}, \"hex\": {}, \"poly\": {}, \"prism\": {}, \"pyramid\": {}, \"n_points\": {}, \"nonpositive_cells\": {}, \"orphan_faces\": {}, \"layer_nonpositive\": {}, \"layer_sj_min\": {:e}, \"core_sj_min\": {:e}, \"first_cell\": [{:e}, {:e}, {:e}], \"t\": {{\"octree\": {:.3}, \"hexcore\": {:.3}, \"layers\": {:.3}, \"foam\": {:.3}, \"su2\": {:.3}, \"total\": {:.3}}}, \"verdict\": \"{}\", \"curvature\": {}, \"leaves_per_level\": {:?}, \"pipeline\": ",
         exp_json, c.input.display().to_string().replace('\\', "/").replace('"', "'"), tris.len(), lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], lb, c.preset, h_surf, delta, r.dy0, n, c.growth, c.fillet, level, side, r.cells, r.hex_cells, r.poly_cells, r.n_prism, r.n_pyramid, r.n_points, r.nonpositive_cells, r.orphan_faces, r.layer_nonpositive, r.layer_sj_min, r.sj_min_core, r.first_min, r.first_median, r.first_max, r.t_octree, r.t_hexcore, r.t_layers, r.t_foam, r.t_su2, r.t_total, verdict.replace('"', "'"), curv_json, r.leaves_per_level
     );
     let json = format!("{hdr}{}, {}}}\n", r.json, report::json_fields(&full));
@@ -542,6 +621,29 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizing_flags_are_registry_aliases() {
+        let args = ["box.stl", "--report-only", "--graded-shell", "on", "--grade-y", "-1", "--grade-h", "0.01", "--edge-refine", "0.25"];
+        let c = parse_args(&args.map(String::from)).unwrap().unwrap();
+        assert_eq!(c.exps, ["grade-y=-1", "grade-h=0.01", "edge-refine=0.25"]);
+    }
+
+    #[test]
+    fn sizing_uses_final_surface_size_and_rejects_conflicts() {
+        let settings = |graded, pairs: &[(&str, f64)]| Refinement::from_settings(graded, |name| pairs.iter().find(|p| p.0 == name).map(|p| p.1));
+        let local = settings(true, &[("grade-y", -1.), ("grade-h", 0.01), ("edge-refine-h", 0.005)]).unwrap();
+        assert_eq!(local.station, Some((Axis::Y, -1.)));
+        assert_eq!(local.station_size.unwrap().factor(0.02).unwrap(), 0.5);
+        assert_eq!(local.edge_refine.unwrap().factor(0.02).unwrap(), 0.25);
+        assert!(local.station_size.unwrap().factor(0.001).is_err());
+        assert!(settings(false, &[("grade-z", 0.)]).is_err());
+        assert!(settings(false, &[("edge-refine", 0.5)]).is_err());
+        assert!(settings(true, &[("grade-h", 1.)]).is_err());
+        assert!(settings(true, &[("grade-x", 1.), ("grade-y", 2.)]).is_err());
+        assert!(settings(true, &[("grade-z", 0.), ("grade-h", 0.01), ("grade-fac", 0.5)]).is_err());
+        assert!(settings(true, &[("edge-refine-h", 0.01), ("edge-refine", 0.5)]).is_err());
+    }
 
     /// closed axis-aligned box as 12 outward triangles
     fn boxtris(lo: V3, hi: V3) -> Vec<Tri> {

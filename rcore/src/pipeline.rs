@@ -8,6 +8,10 @@ use crate::sizing::{self, CurvOptions, CurvStats};
 use std::path::Path;
 use std::time::Instant;
 
+/// Coordinate used for the triangle-centroid station test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis { X, Y, Z }
+
 /// Everything the pipeline needs; `delta < 0` means 4 h_surf, `dy0 <= 0` the stack fit for `growth`, `h_max` infinite = domain size.
 #[derive(Clone, Debug)]
 pub struct MeshSpec {
@@ -50,8 +54,9 @@ pub struct MeshSpec {
     pub curvature: bool,
     pub curv: CurvOptions,
     pub extra_levels: u8,
-    /// synthetic grading (tests / bench): triangles with centroid z > `grade_z` get the surface size `grade_fac * h_surf` (the octree gets the
-    /// extra levels needed); combined with `curvature` by taking the minimum
+    /// Station coordinate (historically called grade_z). The centroid must be strictly above it
+    /// on grade_axis. Take the smaller of grade_fac * h_surf and any existing triangle size.
+    pub grade_axis: Axis,
     pub grade_z: Option<f64>,
     pub grade_fac: f64,
     /// feature refinement: triangles within the layer thickness of a sharp edge (turn above `feature_angle`, default 60) get the surface size
@@ -71,7 +76,7 @@ pub struct MeshSpec {
 
 impl Default for MeshSpec {
     fn default() -> Self {
-        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new() }
+        MeshSpec { origin: [0.0; 3], size: 1.0, lmax: 6, h_surf: 0.0, grade: 0.2, h_max: f64::INFINITY, delta: -1.0, mode: SignMode::Dexel, opt: Options::default(), nlayers: 0, dy0: -1.0, growth: 1.25, snap: 0.4, repair_sj: 0.05, features: false, cont: 0, cont_rings: 3, zip: false, columns: Columns::Harmonic, hg_k: 8.0, feature_angle: 0.0, edge_nodes: false, phong: false, layer_untangle: false, relax_first: false, smooth: -1, write_foam: true, write_su2: true, write_shell_quads: false, curvature: false, curv: CurvOptions::default(), extra_levels: 3, grade_axis: Axis::Z, grade_z: None, grade_fac: 0.5, edge_refine: None, fan_split: None, fan_align: (false, false), fan_bend: false, fan_refine: None, no_layers: Vec::new() }
     }
 }
 
@@ -126,6 +131,85 @@ pub struct Summary {
     pub treated: Vec<crate::report::Treated>,
 }
 
+/// Apply local targets to the existing curvature field before choosing the octree depth.
+fn refine_surface(tris: &[Tri], sizes: &mut [f64], spec: &MeshSpec, h_surf: f64, delta: f64) -> Result<(), String> {
+    if !spec.opt.graded_shell {
+        return Err("station and sharp-edge refinement require --graded-shell on".into());
+    }
+    if let Some(station) = spec.grade_z {
+        let d = spec.grade_axis as usize;
+        let target = h_surf * spec.grade_fac.clamp(1e-3, 1.0);
+        for (t, h) in tris.iter().zip(sizes.iter_mut()) {
+            if (t[0][d] + t[1][d] + t[2][d]) / 3.0 > station {
+                *h = h.min(target);
+            }
+        }
+    }
+    if let Some(fe) = spec.edge_refine {
+        let target = h_surf * fe.clamp(1e-3, 1.0);
+        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
+        let wn = crate::wallnormal::WallNormals::new(tris, ang);
+        let bvh = crate::bvh::Bvh::new(tris);
+        let near: Vec<bool> = crate::tree::par_map(tris, |t| {
+            let c = [0, 1, 2].map(|d| (t[0][d] + t[1][d] + t[2][d]) / 3.0);
+            wn.sharp_within(&bvh, c, delta)
+        });
+        for (h, nr) in sizes.iter_mut().zip(near) {
+            if nr {
+                *h = h.min(target);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn station_uses_centroids_and_preserves_finer_sizes() {
+    let tris = [
+        [[1., -2., 0.], [1., 1., 0.], [1., 1., 3.]],
+        [[0., 1., 0.], [0., 1., 1.], [0., 2., 0.]],
+        [[1., 1., 1.], [2., 1., 1.], [1., 2., 1.]],
+    ];
+    let mut spec = MeshSpec { grade_z: Some(0.), ..Default::default() };
+    assert!(refine_surface(&tris, &mut [1.; 3], &spec, 1., 1.).is_err());
+    spec.opt.graded_shell = true;
+    for (axis, expected) in [(Axis::X, [0.5, 1., 0.1]), (Axis::Y, [1., 0.5, 0.1]), (Axis::Z, [0.5, 0.5, 0.1])] {
+        spec.grade_axis = axis;
+        let mut sizes = [1., 1., 0.1];
+        refine_surface(&tris, &mut sizes, &spec, 1., 1.).unwrap();
+        assert_eq!(sizes, expected);
+    }
+}
+
+#[test]
+fn sharp_edges_use_layer_thickness_and_combine_with_the_station() {
+    let tris = crate::stl::read(std::path::Path::new("../examples/box.stl")).unwrap();
+    let mut spec = MeshSpec { grade_z: Some(0.), grade_fac: 0.25, edge_refine: Some(0.5), ..Default::default() };
+    spec.opt.graded_shell = true;
+    let mut sizes = vec![1.; tris.len()];
+    refine_surface(&tris, &mut sizes, &spec, 1., 0.01).unwrap();
+    assert!(sizes.contains(&1.) && sizes.contains(&0.25));
+    refine_surface(&tris, &mut sizes, &spec, 1., 0.5).unwrap();
+    assert!(sizes.contains(&0.5) && sizes.contains(&0.25) && !sizes.contains(&1.));
+}
+
+fn check_depth(level: u8, graded: bool) -> Result<(), String> {
+    // The graded shell needs one additional bit for doubled-lattice keys.
+    let limit = crate::octree::MAX_LEVEL - u8::from(graded);
+    if level > limit {
+        return Err(format!("refinement needs octree level {level}, maximum is {limit}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn refinement_must_fit_the_octree_lattice() {
+    assert!(check_depth(20, false).is_ok());
+    assert!(check_depth(21, false).is_err());
+    assert!(check_depth(19, true).is_ok());
+    assert!(check_depth(20, true).is_err());
+}
+
 /// Run the pipeline on `tris` and write the requested outputs under `out`.
 pub fn run(tris: &[Tri], spec: &MeshSpec, out: &Path) -> Result<Summary, String> {
     run_with(tris, spec, out, None)
@@ -159,40 +243,15 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         sf.tri_h = Some(th);
         curv = Some(st);
     }
-    if let Some(zc) = spec.grade_z {
-        let fine = spec.grade_fac.clamp(1e-3, 1.0);
-        let mut th = sf.tri_h.take().unwrap_or_else(|| vec![h_surf; tris.len()]);
-        for (t, h) in tris.iter().zip(th.iter_mut()) {
-            if (t[0][2] + t[1][2] + t[2][2]) / 3.0 > zc {
-                *h = h.min(h_surf * fine);
-            }
-        }
+    if spec.grade_z.is_some() || spec.edge_refine.is_some() {
+        let th = sf.tri_h.get_or_insert_with(|| vec![h_surf; tris.len()]);
+        refine_surface(tris, th, spec, h_surf, delta)?;
         let cs = spec.size / (1u64 << spec.lmax) as f64;
-        let hmin = th.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hmin = th.iter().copied().fold(f64::INFINITY, f64::min);
         lvl = lvl.max(spec.lmax + ((cs / hmin).log2().ceil().max(0.0) as u8).min(spec.extra_levels));
-        sf.tri_h = Some(th);
-    }
-    if let Some(fe) = spec.edge_refine {
-        let fine = fe.clamp(1e-3, 1.0);
-        let ang = if spec.feature_angle > 0.0 { spec.feature_angle } else { 60.0 };
-        let wn = crate::wallnormal::WallNormals::new(tris, ang);
-        let bvh = crate::bvh::Bvh::new(tris);
-        let mut th = sf.tri_h.take().unwrap_or_else(|| vec![h_surf; tris.len()]);
-        let near: Vec<bool> = crate::tree::par_map(tris, |t| {
-            let c = [0, 1, 2].map(|d| (t[0][d] + t[1][d] + t[2][d]) / 3.0);
-            wn.sharp_within(&bvh, c, delta)
-        });
-        for (h, &nr) in th.iter_mut().zip(&near) {
-            if nr {
-                *h = h.min(h_surf * fine);
-            }
-        }
-        let cs = spec.size / (1u64 << spec.lmax) as f64;
-        let hmin = th.iter().cloned().fold(f64::INFINITY, f64::min);
-        lvl = lvl.max(spec.lmax + ((cs / hmin).log2().ceil().max(0.0) as u8).min(spec.extra_levels));
-        sf.tri_h = Some(th);
     }
     let t_sizing = t0.elapsed().as_secs_f64();
+    check_depth(lvl, opt.graded_shell)?;
     let oc = Octree::build_clipped(tris, spec.origin, spec.size, lvl, &sf, 0, spec.mode, Clip::Shell { delta });
     let t_octree = t0.elapsed().as_secs_f64();
     let viol = oc.balance_violations();

@@ -10,6 +10,29 @@ mantle wing.stl -o case --exp ortho-smooth,edge-bands
 
 Every run records the features it used: `"experimental": [...]` in `mantle_summary.json` and a line at the top of `mantle_report.md`. Combinations are not tested unless listed below.
 
+## Local sizing parameters
+
+These settings are experimental and require `--graded-shell on`. They extend the existing station and sharp-edge controls. The direct flags, `--exp name=value` and environment variables all use the same registry. `mantle --list-exp` shows the names, units, status and evidence.
+
+| Parameter | Effect |
+|---|---|
+| `grade-x`, `grade-y`, `grade-z` | Select one axis and a finite station in geometry units. Refine triangles whose centroid is strictly above that station. |
+| `grade-fac` or `grade-h` | Choose a factor of the final surface size (default 0.5) or an absolute target for the station. |
+| `edge-refine` or `edge-refine-h` | Choose a factor or an absolute target within one layer thickness of a sharp edge. |
+
+For example, these request the same size above y = 0 on the example sphere.
+
+```bash
+mantle examples/sphere.stl -o runs/factor --graded-shell on --pillow-init cone --h-surf 0.0625 --farfield 4 --foam-only --grade-y 0 --grade-fac 0.5
+mantle examples/sphere.stl -o runs/absolute --graded-shell on --pillow-init cone --h-surf 0.0625 --farfield 4 --foam-only --exp grade-y=0,grade-h=0.03125
+```
+
+A direct flag or `--exp` value overrides the same environment setting, e.g. `MANTLE_EXP_GRADE_Y`. Duplicate CLI settings, multiple axes, and a factor and absolute size for the same target are errors. Positive factors are clamped to 0.001–1 as before. Absolute sizes must lie in that range times the final `h_surf`.
+
+The summary lists active names in `experimental`, supplied values in `local_refinement.settings` and effective targets alongside them. The Markdown report includes a replay command fragment and the target sizes, including in `--report-only` mode.
+
+**Status is mixed.** The sphere passed OpenFOAM checks. The same y station on the box gave 10 highly skew faces. Graded transitions can still distort layers at sharp edges. See the [measured cases](../examples/README.md#experimental-local-refinement).
+
 ## Status
 
 | feature | status | what it does | evidence (from the 19-20 Dec 2026 audit) |
