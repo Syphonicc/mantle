@@ -952,17 +952,25 @@ enum PhongTail {
     Ok(Vec<V3>),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PhongOrigin {
+    Shell,
+    Streamline,
+}
+
 /// Replace the part of a streamline closer than `db` to the wall by the straight segment from its point `q` at wall distance `db` to the Phong
 /// foot of `q`. Skipped for failed traces and paths that never get `db` away from the wall.
-fn phong_tail(t: &TraceOut, bvh: &Bvh, wn: &crate::wallnormal::WallNormals, db: f64) -> PhongTail {
+fn phong_tail(t: &TraceOut, bvh: &Bvh, wn: &crate::wallnormal::WallNormals, db: f64, origin: PhongOrigin) -> PhongTail {
     if t.code != 0 || t.path.len() < 2 {
         return PhongTail::Skip;
     }
     // a shell vertex whose nearest wall point is on a sharp convex edge lies in the edge's normal gap: its column is an edge spoke (nearest foot,
     // straight), even if its streamline happens to end on a face next to the edge
-    let (d0, w0, t0) = bvh.closest(t.path[0]);
-    if wn.near_sharp(t0, w0, 1e-9 * d0.max(1e-300)) {
-        return PhongTail::Fail;
+    if origin == PhongOrigin::Shell {
+        let (d0, w0, t0) = bvh.closest(t.path[0]);
+        if wn.near_sharp(t0, w0, 1e-9 * d0.max(1e-300)) {
+            return PhongTail::Fail;
+        }
     }
     let dist: Vec<f64> = t.path.iter().map(|&p| bvh.closest(p).0).collect();
     // last path point (from the shell end) still at least db from the wall
@@ -984,7 +992,7 @@ fn phong_tail(t: &TraceOut, bvh: &Bvh, wn: &crate::wallnormal::WallNormals, db: 
 }
 
 /// Solve the band field for the shell of `hc` and trace one streamline per shell vertex.
-fn harmonic_traces(hc: &HexCore, tris: &[Tri], bvh: &Bvh, opt: &LayerOptions) -> (Vec<TraceOut>, HarmStats) {
+fn harmonic_traces(hc: &HexCore, tris: &[Tri], bvh: &Bvh, opt: &LayerOptions, origin: PhongOrigin) -> (Vec<TraceOut>, HarmStats) {
     let sh = &hc.shell;
     let fwn = Fwn::new(tris);
     let mut dv: Vec<f64> = par_map(&sh.pts, |&p| bvh.closest(p).0);
@@ -1001,7 +1009,7 @@ fn harmonic_traces(hc: &HexCore, tris: &[Tri], bvh: &Bvh, opt: &LayerOptions) ->
         let wn = crate::wallnormal::WallNormals::new(tris, ang);
         // band: a quarter grid cell (below it the streamline is the nearest-point segment to the wall)
         let db = 0.25 * h.hg;
-        let res = par_map(&tr, |t| phong_tail(t, bvh, &wn, db));
+        let res = par_map(&tr, |t| phong_tail(t, bvh, &wn, db, origin));
         for (t, r) in tr.iter_mut().zip(res) {
             match r {
                 PhongTail::Skip => {}
@@ -1201,12 +1209,12 @@ struct Prep {
     feat: Features,
 }
 
-fn prep(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> Prep {
+fn prep(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, origin: PhongOrigin) -> Prep {
     let t = Instant::now();
     let bvh = Bvh::new(tris);
     let harmonic = opt.columns == Columns::Harmonic;
     let (traces, hstats) = if harmonic {
-        let (t, h) = harmonic_traces(hc, tris, &bvh, opt);
+        let (t, h) = harmonic_traces(hc, tris, &bvh, opt, origin);
         (t, Some(h))
     } else {
         (Vec::new(), None)
@@ -1229,7 +1237,7 @@ fn prep(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> Prep {
 pub fn build(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
     let t0 = Instant::now();
     prof::reset();
-    let pre = prep(hc, tris, opt);
+    let pre = prep(hc, tris, opt, PhongOrigin::Shell);
     // Phong feet: away from defects the columns are valid by construction, and the quality-driven column merges of the repair rounds can trade a
     // few bad cells for many (fine sizing), while at colliding fans (thin trailing edges, feature corners) they are still what fixes them (coarse
     // sizing). Both variants are built (manifold fixup only / with quality repairs) and the better one by `mesh_key` is kept: deterministic.
@@ -1257,6 +1265,40 @@ pub fn build(hc: &HexCore, tris: &[Tri], opt: &LayerOptions) -> LayerMesh {
     m.stats.t_layers = t0.elapsed().as_secs_f64();
     m.stats.prof = prof::json();
     m
+}
+
+/// Last resort after layer fallback. Near a convex rim the nearest point of the *shell* vertex can be on the edge even when
+/// the streamline reaches a smooth face. Give the near-wall point its own Phong solve before declaring it an edge spoke.
+/// Only retry a layout that has already released its edge nodes. Leave the original mesh intact unless the retry is clean.
+pub(crate) fn retry_streamline_feet(hc: &HexCore, tris: &[Tri], opt: &LayerOptions, original: &LayerMesh) -> Option<LayerMesh> {
+    if !opt.phong || opt.columns != Columns::Harmonic || opt.cont != 0 || opt.features || opt.zip || original.stats.edge_cols != 0 {
+        return None;
+    }
+    let first = original.mesh.cells.len() - original.cell_layer.len();
+    if !original.mesh.foam_geom().1[first..].iter().any(|&(_, v)| v <= 0.0) {
+        return None;
+    }
+    let t0 = Instant::now();
+    let retry = LayerOptions { edge_nodes: false, repair_sj: 0.0, ..opt.clone() };
+    let pre = prep(hc, tris, &retry, PhongOrigin::Streamline);
+    // One manifold-only build. Quality-driven merges can recreate the collapsed fans we are trying to avoid.
+    let mut m = build_one(hc, &retry, &pre);
+    if m.mesh.stats.orphan_faces + m.mesh.stats.nonmanifold_faces > 0 || !clean_retry(&m.stats, &original.stats) {
+        return None;
+    }
+    let (q, _) = crate::quality::compute(&m.mesh);
+    if q.failed_checks != 0 || q.n_bad_cells != 0 || q.n_jacobian != 0 {
+        return None;
+    }
+    m.stats.t_layers = t0.elapsed().as_secs_f64();
+    m.stats.prof = prof::json();
+    Some(m)
+}
+
+// Compare first-node distances at the same stage, before first-height relaxation in either layout.
+fn clean_retry(s: &LayerStats, original: &LayerStats) -> bool {
+    s.orient_mismatch + s.nonmanifold + s.degenerate_quads + s.n_nonpositive + s.n_bad_pyr + s.folded_after == 0
+        && s.sj_min > 0.0 && s.first_dist_off10 <= original.first_dist_off10
 }
 
 /// Layer build with edge-node release: the repair rounds of `build_rounds` run first with every edge-node curve on; if invalid cells remain
@@ -4204,6 +4246,33 @@ mod tests {
     use crate::hexcore::{self, Options};
     use crate::octree::{Clip, Octree, SignMode, SizeField};
     use std::f64::consts::PI;
+
+    #[test]
+    fn streamline_foot_requires_a_near_wall_normal() {
+        // The shell point is in the normal gap of a convex edge. Only one of these paths
+        // bends far enough towards the top face to have a smooth normal through its near-wall point.
+        let (a, b) = ([1.0, 0.0, 1.0], [1.0, 1.0, 1.0]);
+        let tris = [[a, b, [0.0, 0.5, 1.0]], [b, a, [1.0, 0.5, 0.0]]];
+        let bvh = Bvh::new(&tris);
+        let wn = crate::wallnormal::WallNormals::new(&tris, 60.0);
+        let trace = |x| TraceOut { path: vec![[1.25, 0.5, 1.5], [x, 0.5, 1.125], [x.min(1.0), 0.5, 1.0]], ..Default::default() };
+        let face = trace(0.875);
+        assert!(matches!(phong_tail(&face, &bvh, &wn, 0.125, PhongOrigin::Shell), PhongTail::Fail));
+        let PhongTail::Ok(path) = phong_tail(&face, &bvh, &wn, 0.125, PhongOrigin::Streamline) else { panic!("expected a smooth foot") };
+        assert_eq!(path.last(), Some(&[0.875, 0.5, 1.0]));
+        assert!(matches!(phong_tail(&trace(1.125), &bvh, &wn, 0.125, PhongOrigin::Streamline), PhongTail::Fail));
+    }
+
+    #[test]
+    fn streamline_retry_preserves_first_height_and_requires_clean_layers() {
+        let old = LayerStats { first_dist_off10: 2, n_nonpositive: 1, ..Default::default() };
+        let good = LayerStats { sj_min: 0.01, first_dist_off10: 2, ..Default::default() };
+        assert!(clean_retry(&good, &old));
+        assert!(!clean_retry(&LayerStats { first_dist_off10: 3, ..good.clone() }, &old));
+        assert!(!clean_retry(&LayerStats { n_nonpositive: 1, ..good.clone() }, &old));
+        assert!(!clean_retry(&LayerStats { folded_after: 1, ..good.clone() }, &old));
+        assert!(!clean_retry(&LayerStats { nonmanifold: 1, ..good }, &old));
+    }
 
     #[test]
     fn laplace_mv_independent_of_thread_count() {
