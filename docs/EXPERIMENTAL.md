@@ -19,6 +19,7 @@ Every run records the features it used: `"experimental": [...]` in `mantle_summa
 | `frustum-fallback` | not working | An invalid layer cell's quad collapses onto one foot when the foot lies in the kernel of the cone over the shell quad (a certified frustum). | The kernel test passes for > 95 % of invalid cells, but merging through wall-node clusters loses the guarantee. Needs explicit per-quad frusta. |
 | `predict-invalid` | diagnostic | A-priori validity of the straight-spoke stack of every shell quad; prints precision and recall to stderr. | Precision 83–98 %, recall 26–69 %; it misses curved columns. |
 | `relax-need` | not working | Keeps a first-height lift only on columns whose lift fixed one of their own cells. | The fixes need the broad lift, so the relaxation gets discarded (wing2 y+1: inverted 10 → 45). |
+| `streamline-feet` | promising | Retry inverted layers at released edges with a near-wall Phong projection. | Cylinder 30 at default sizing went from three non-positive volumes to zero and passed `checkMesh`. See below. |
 | `layer-fallback` | default since 22 Dec 2026 | See "Promoted to default" below. | |
 | `sweep-invalid` | not working | The Laplacian layer sweeps start only around invalid cells. | y+1 inverted cells vs default / no-layer-sweeps: junction 125 vs 162 / 5, wing2 6 vs 0 / 10, m6like 28 vs 30 / 2. The sweeps around the invalid cells themselves do the damage. |
 | `edge-bands` | mixed | Edge-aligned shell bands at sharp convex edges (`docs/EDGE_SHELL_DESIGN_v1.md`). | M6 y+1 medium: severe faces 20.5k → 883. Band ends and sides break at other sizes. |
@@ -26,6 +27,43 @@ Every run records the features it used: `"experimental": [...]` in `mantle_summa
 Related tool (not experimental): `--no-layers-at X,Y,Z,R` removes the layers around a point on request (see `docs/TOOLKIT.md`).
 
 The legacy environment variables (`MANTLE_EXP_ORTHO`, `MANTLE_DBG_NO_LSWEEP`, `MANTLE_EXP_FALLBACK`, `MANTLE_EXP_PREDICT`, `MANTLE_EXP_RELAX_NEED`, `MANTLE_E3`) still switch the same features, so older scripts keep working.
+
+## Retrying inverted layers with `streamline-feet`
+
+At a sharp convex rim, a shell vertex can project onto the edge while its harmonic streamline bends towards a smooth face. Forcing those columns into one fan can fold the first layer. This experiment tries the Phong projection again from the near-wall point of each streamline. The usual inverse projection still has to find a normal through that point.
+
+The retry runs only when a non-positive layer volume survives the normal fallback and the layout has no remaining structured edge columns. It keeps the same core, shell, layer count and first-height target. It builds one alternative without quality-driven column merges. The original mesh wins unless the alternative has clean topology, positive layer Jacobians, no failed internal quality checks and no increase in the number of columns more than 10% off the requested first-node distance. That last comparison uses both layouts before first-height relaxation. Explicit `--no-layers-at` regions and layer untangling skip the retry.
+
+The experimental list records the request. The summary contains `pipeline.streamline_feet_used: true` only if the replacement was accepted. The retry costs another layer build and holds the original mesh until the checks finish.
+
+To reproduce seed 42, cylinder 30, run from the repository root with Gmsh 5.0.0, NumPy 2.2.6 and OpenFOAM v2506. The generator's `--h` sets the STL tessellation. Both Mantle runs use default sizing.
+
+```bash
+(cd rcore && cargo build --release)
+mkdir -p proto2d/runs/cylinder30
+cd proto2d/runs/cylinder30
+python3 ../../shape_gen_v4.py cylinder input.stl --h 0.01882
+sha256sum input.stl
+../../../rcore/target/release/mantle input.stl -o baseline --foam-only
+../../../rcore/target/release/mantle input.stl -o retry --foam-only --exp streamline-feet
+checkMesh -case baseline
+checkMesh -case retry
+```
+
+The 3,034-triangle STL has SHA-256 `3fc12076e2f948ed1916814b93eaf2b9bc8e0fb13f890bf602232a9e9c4673c0`. The two meshes have 156,952 cells each.
+
+| Cylinder 30, default sizing | Baseline | `--exp streamline-feet` |
+|---|---:|---:|
+| OpenFOAM `checkMesh` | 5 failed checks | Mesh OK |
+| Non-positive volumes | 3 | 0 |
+| Hexes with a non-positive corner Jacobian | 40 | 0 |
+| Minimum scaled Jacobian, layers / core | −1 / 0.301 | 0.000036 / 0.301 |
+| Faces above 70° non-orthogonality | 1,513 | 67 |
+| Wall area within 0.5–2 times the target first height | 94.80% | 100% |
+
+The area fraction comes from `proto2d/wall_layer_stats_v1.py` using each run's `dy0`. The worst angle is still 80.85° and the smallest layer Jacobian is close to zero. These are mesh checks. Solver behaviour, the regression matrix and the wing suite still need validation.
+
+Two other default-size cylinders from the same seed kept their original mesh files byte for byte with the switch enabled. Index 0 (`--h 0.01977`) still fails skewness with zero non-positive volumes. Index 40 (`--h 0.02089`) still has one negative volume and five failed OpenFOAM checks. The retry did not replace either mesh.
 
 ## Promoted to default (Dec 2026)
 

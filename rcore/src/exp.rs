@@ -41,6 +41,13 @@ pub const LIST: &[Exp] = &[
         evidence: "y+1 inverted cells vs default / no-layer-sweeps: junction 125 vs 162 / 5, wing2 6 vs 0 / 10, m6like 28 vs 30 / 2: the sweeps around the invalid cells themselves do the damage",
     },
     Exp {
+        name: "streamline-feet",
+        env: "MANTLE_EXP_STREAMLINE_FEET",
+        status: "promising",
+        what: "retry inverted layers at released edges using Phong normals at the near-wall ends of streamlines",
+        evidence: "seed 42 cylinder 30, default sizing: 3 -> 0 negative volumes, 40 -> 0 invalid hex Jacobians",
+    },
+    Exp {
         name: "layer-fallback",
         env: "MANTLE_EXP_LAYER_FALLBACK",
         status: "default",

@@ -224,13 +224,13 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     }
     let t_hexcore = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let lm = (nlayers > 0).then(|| {
+    let layer_opt = (nlayers > 0).then(|| {
         if dy0 <= 0.0 {
             dy0 = layers::fit_dy0(delta, nlayers, growth);
         }
-        layers::build(&hc, tris, &LayerOptions { features: spec.features, cont: spec.cont, cont_rings: spec.cont_rings, zip: spec.zip, n: nlayers, dy0, growth, snap: spec.snap, repair_sj: spec.repair_sj, columns, hg_k: spec.hg_k, feature_angle: spec.feature_angle, edge_nodes: spec.edge_nodes, phong: spec.phong, fan_bend: spec.fan_bend, smooth_sweeps: if spec.smooth >= 0 { spec.smooth as usize } else if columns == Columns::Harmonic { 25 } else { 0 } })
+        LayerOptions { features: spec.features, cont: spec.cont, cont_rings: spec.cont_rings, zip: spec.zip, n: nlayers, dy0, growth, snap: spec.snap, repair_sj: spec.repair_sj, columns, hg_k: spec.hg_k, feature_angle: spec.feature_angle, edge_nodes: spec.edge_nodes, phong: spec.phong, fan_bend: spec.fan_bend, smooth_sweeps: if spec.smooth >= 0 { spec.smooth as usize } else if columns == Columns::Harmonic { 25 } else { 0 } }
     });
-    let mut lm = lm;
+    let mut lm = layer_opt.as_ref().map(|opt| layers::build(&hc, tris, opt));
     let fix = match lm.as_mut() {
         Some(l) if spec.layer_untangle => {
             let bvh = crate::bvh::Bvh::new(tris);
@@ -240,17 +240,29 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
         }
         _ => None,
     };
-    let relax = match lm.as_mut() {
+    let mut relax = match lm.as_mut() {
         Some(l) if spec.relax_first => Some(crate::layerfix::relax_first_height(&hc, l, 3.0, 1000.0, 8)),
         _ => None,
     };
     // Layer fallback (default since 22 Dec 2026; A/B: MANTLE_NO_FALLBACK): straighten / unfold / merge ladder for the cells still invalid, and
     // the `--no-layers-at` regions (`layerfix::fallback`)
     let fb_on = std::env::var_os("MANTLE_NO_FALLBACK").is_none() || crate::exp::on("layer-fallback");
-    let fallback = match lm.as_mut() {
+    let mut fallback = match lm.as_mut() {
         Some(l) if spec.relax_first && (fb_on || !spec.no_layers.is_empty()) => Some(crate::layerfix::fallback(&hc, l, &crate::bvh::Bvh::new(tris), &spec.no_layers)),
         _ => None,
     };
+    let mut retried = false;
+    if crate::exp::on("streamline-feet") && fallback.as_ref().is_some_and(|f| f.bad_after > 0) && spec.no_layers.is_empty() && fix.is_none() && spec.fan_refine.is_none() {
+        if let (Some(l), Some(opt)) = (lm.as_mut(), layer_opt.as_ref()) {
+            if let Some(clean) = layers::retry_streamline_feet(&hc, tris, opt, l) {
+                *l = clean;
+                // The old sites and cell ids describe the discarded mesh. The replacement needs neither repair.
+                relax = None;
+                fallback = None;
+                retried = true;
+            }
+        }
+    }
     if let (Some(l), true) = (lm.as_ref(), std::env::var_os("MANTLE_DBG_NEGCELLS").is_some()) {
         // debug: every non-positive-volume cell after the fallback (layer level, 0 = core / pillow; centre; OpenFOAM score)
         let first = l.mesh.cells.len() - l.cell_layer.len();
@@ -271,7 +283,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     // last: cells still invalid are merged with a neighbour (local layer termination); changes cell ids
     // (the fallback supersedes it, and its cell ids for the report would go stale)
     let merged = match lm.as_mut() {
-        Some(l) if spec.relax_first && fallback.is_none() => Some(crate::layerfix::merge_invalid_layer_cells(l, 6, 4)),
+        Some(l) if spec.relax_first && fallback.is_none() && !retried => Some(crate::layerfix::merge_invalid_layer_cells(l, 6, 4)),
         _ => None,
     };
     if let (Some(l), Some(md)) = (lm.as_mut(), spec.fan_refine) {
@@ -342,6 +354,7 @@ pub fn run_with(tris: &[Tri], spec: &MeshSpec, out: &Path, geom: Option<&crate::
     let pj: Vec<String> = patches.iter().map(|(n, c)| format!("\"{n}\": {c}")).collect();
     let stg = |x: &hexcore::SjStage| format!("{{\"min\": {:e}, \"mean\": {:.6}, \"n_lt_0p1\": {}, \"n_lt_0p2\": {}, \"n_lt_0p3\": {}}}", x.min, x.mean, x.n_lt_0p1, x.n_lt_0p2, x.n_lt_0p3);
     let lj = lm.as_ref().map_or(String::new(), |l| format!(", \"layers\": {}, \"t_layers_total\": {:.3}", l.stats.json(), t_layers));
+    let lj = if retried { lj + ", \"streamline_feet_used\": true" } else { lj };
     let lj = match &relax {
         Some(r) => format!("{lj}, \"relax_first\": {}", r.json()),
         None => lj,
